@@ -30,7 +30,7 @@
 
   <header>
     <div class="container nav">
-      <a class="brand" href="/" onclick="window.location.reload(); return false;">
+      <a class="brand" href="/" onclick="if('scrollRestoration' in history) history.scrollRestoration='manual'; window.scrollTo(0,0); if(location.hash){location.href='/';}else{location.reload();} return false;">
         <img src="logo.png" alt="Numpad Arrow" />
         <span>Numpad Arrow</span>
       </a>
