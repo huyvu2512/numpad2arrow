@@ -6,6 +6,7 @@ const I18N = {
     heroTitle: 'Dùng Numpad thay<br />phím mũi tên.',
     heroSub: 'Biến cụm phím 8 / 5 / 4 / 6 thành bốn phím lên, xuống, trái, phải trên Windows. Bật tắt nhanh bằng F9, tùy chỉnh phím dễ dàng.',
     dlText: (v) => `Tải bản cài đặt (${v})`,
+    dlUnit: 'lượt tải',
     demoIn: 'Khi bấm Numpad',
     demoOut: 'Phím mũi tên tương ứng',
     featTitle: 'Gọn nhẹ và dễ dùng',
@@ -59,6 +60,7 @@ const I18N = {
     heroTitle: 'Use your Numpad<br />as arrow keys.',
     heroSub: 'Turn 8 / 5 / 4 / 6 into up, down, left, and right arrow keys on Windows. Toggle anytime with F9 and customize keys freely.',
     dlText: (v) => `Download Installer (${v})`,
+    dlUnit: 'downloads',
     demoIn: 'Press on Numpad',
     demoOut: 'Mapped arrow keys',
     featTitle: 'Lightweight & effortless',
@@ -112,6 +114,7 @@ const I18N = {
     heroTitle: 'テンキーを<br />矢印キーに。',
     heroSub: 'Windowsで 8 / 5 / 4 / 6 を上下左右の矢印キーとして使えます。F9で素早く切り替え、キー変更も簡単です。',
     dlText: (v) => `インストーラーをダウンロード (${v})`,
+    dlUnit: 'ダウンロード',
     demoIn: 'テンキー入力',
     demoOut: '対応する矢印キー',
     featTitle: '軽快でシンプル',
@@ -165,6 +168,7 @@ const I18N = {
     heroTitle: '넘패드를<br />방향키처럼.',
     heroSub: 'Windows에서 8 / 5 / 4 / 6 키를 상하좌우 방향키로 사용하세요. F9로 빠르게 켜고 끄며 키 설정도 자유롭습니다.',
     dlText: (v) => `설치 파일 다운로드 (${v})`,
+    dlUnit: '다운로드',
     demoIn: '넘패드 입력',
     demoOut: '출력 방향키',
     featTitle: '가볍고 간편한 사용성',
@@ -218,6 +222,7 @@ const I18N = {
     heroTitle: '用小键盘<br />替代方向键。',
     heroSub: '在 Windows 上将 8 / 5 / 4 / 6 变成上、下、左、右方向键。按 F9 快速开关，按键可自由定制。',
     dlText: (v) => `下载安装程序 (${v})`,
+    dlUnit: '次下载',
     demoIn: '按下小键盘',
     demoOut: '对应方向键',
     featTitle: '轻量顺手',
@@ -435,6 +440,18 @@ window.addEventListener('blur', () => {
   document.querySelectorAll('.key.pressed').forEach((el) => el.classList.remove('pressed'));
 });
 
+function animateCount(el, target) {
+  const duration = 900;
+  const start = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - start) / duration);
+    const eased = 1 - Math.pow(1 - p, 3);
+    el.textContent = Math.round(target * eased).toLocaleString();
+    if (p < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
 async function syncLatestVersion() {
   const repo = 'huyvu2512/numpad2arrow';
   const opts = {
@@ -444,10 +461,11 @@ async function syncLatestVersion() {
 
   let ver = null;
   let setupUrl = null;
+  let totalDownloads = null;
 
   const endpoints = [
+    `https://api.github.com/repos/${repo}/releases?per_page=20`,
     `https://api.github.com/repos/${repo}/releases/latest`,
-    `https://api.github.com/repos/${repo}/releases?per_page=1`,
     `https://api.github.com/repos/${repo}/tags?per_page=1`,
   ];
 
@@ -456,7 +474,8 @@ async function syncLatestVersion() {
       const res = await fetch(url, opts);
       if (!res.ok) continue;
       const json = await res.json();
-      const item = Array.isArray(json) ? json[0] : json;
+      const list = Array.isArray(json) ? json : [json];
+      const item = list.find((r) => r && !r.draft) || list[0];
       if (!item) continue;
 
       ver = item.tag_name || item.name || null;
@@ -466,18 +485,39 @@ async function syncLatestVersion() {
           item.assets.find((a) => /\.exe$/i.test(a.name));
         if (exe && exe.browser_download_url) setupUrl = exe.browser_download_url;
       }
+
+      if (list.some((r) => Array.isArray(r.assets))) {
+        totalDownloads = list.reduce(
+          (sum, rel) =>
+            sum +
+            (Array.isArray(rel.assets)
+              ? rel.assets.reduce((s, a) => s + (a.download_count || 0), 0)
+              : 0),
+          0
+        );
+      }
       if (ver) break;
     } catch {
       // Try next fallback endpoint
     }
   }
 
-  if (!ver) return;
-  currentVer = ver;
-  const dlText = document.getElementById('dl-text');
-  const dlBtn = document.getElementById('btn-download');
-  if (dlText) dlText.textContent = I18N[currentLang].dlText(currentVer);
-  if (dlBtn && setupUrl) dlBtn.href = setupUrl;
+  if (ver) {
+    currentVer = ver;
+    const dlText = document.getElementById('dl-text');
+    const dlBtn = document.getElementById('btn-download');
+    if (dlText) dlText.textContent = I18N[currentLang].dlText(currentVer);
+    if (dlBtn && setupUrl) dlBtn.href = setupUrl;
+  }
+
+  if (totalDownloads !== null) {
+    const stat = document.getElementById('dl-stat');
+    const countEl = document.getElementById('dl-count');
+    if (stat && countEl) {
+      stat.hidden = false;
+      animateCount(countEl, totalDownloads);
+    }
+  }
 }
 
 initTheme();
