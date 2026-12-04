@@ -16,7 +16,7 @@ use std::sync::Mutex;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
@@ -32,15 +32,15 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetMenuItemBitmaps, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CreateIconFromResourceEx,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetMenuItemBitmaps, SetWindowsHookExW, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
 };
 
 use config::{is_valid_numpad_non_extended, AppConfig};
@@ -594,7 +594,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAYICON => {
             let ev = lparam as u32;
             if ev == WM_LBUTTONUP {
+                let was_enabled = ENABLED.load(Ordering::Relaxed);
                 toggle_enabled_fn();
+                if !was_enabled {
+                    show_panel();
+                }
             } else if ev == WM_RBUTTONUP {
                 show_context_menu(hwnd);
             }
@@ -699,7 +703,8 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(-4);
         let mutex_name = wide("Global\\numpad2arrow_single_instance_v1");
         let _mutex = CreateMutexW(null(), 1, mutex_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let err = GetLastError();
+        if _mutex.is_null() || err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED {
             let cls = wide("numpad2arrow_tray_wnd");
             let existing = FindWindowW(cls.as_ptr(), null());
             if !existing.is_null() {
@@ -753,6 +758,7 @@ fn main() {
             hinstance,
             null(),
         );
+        ChangeWindowMessageFilterEx(MAIN_HWND, WM_SHOW_PANEL, MSGFLT_ALLOW, null_mut());
 
         init_panel(
             hinstance,
