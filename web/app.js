@@ -453,52 +453,68 @@ function animateCount(el, target) {
 }
 
 async function syncLatestVersion() {
-  const repo = 'huyvu2512/numpad2arrow';
-  const opts = {
-    cache: 'no-store',
-    headers: { Accept: 'application/vnd.github+json' },
-  };
-
   let ver = null;
   let setupUrl = null;
   let totalDownloads = null;
 
-  const endpoints = [
-    `https://api.github.com/repos/${repo}/releases?per_page=20`,
-    `https://api.github.com/repos/${repo}/releases/latest`,
-    `https://api.github.com/repos/${repo}/tags?per_page=1`,
-  ];
-
-  for (const url of endpoints) {
-    try {
-      const res = await fetch(url, opts);
-      if (!res.ok) continue;
-      const json = await res.json();
-      const list = Array.isArray(json) ? json : [json];
-      const item = list.find((r) => r && !r.draft) || list[0];
-      if (!item) continue;
-
-      ver = item.tag_name || item.name || null;
-      if (Array.isArray(item.assets)) {
-        const exe =
-          item.assets.find((a) => /^Numpad2Arrow\.exe$/i.test(a.name)) ||
-          item.assets.find((a) => /\.exe$/i.test(a.name));
-        if (exe && exe.browser_download_url) setupUrl = exe.browser_download_url;
+  try {
+    const res = await fetch('/api/stats', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      ver = data.version || null;
+      setupUrl = data.downloadUrl || null;
+      if (typeof data.totalDownloads === 'number') {
+        totalDownloads = data.totalDownloads;
       }
+    }
+  } catch {
+    // Fallback to direct GitHub API when running locally without /api/stats
+  }
 
-      if (list.some((r) => Array.isArray(r.assets))) {
-        totalDownloads = list.reduce(
-          (sum, rel) =>
-            sum +
-            (Array.isArray(rel.assets)
-              ? rel.assets.reduce((s, a) => s + (a.download_count || 0), 0)
-              : 0),
-          0
-        );
+  if (!ver) {
+    const repo = 'huyvu2512/numpad2arrow';
+    const opts = {
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json' },
+    };
+
+    const endpoints = [
+      `https://api.github.com/repos/${repo}/releases?per_page=20`,
+      `https://api.github.com/repos/${repo}/releases/latest`,
+      `https://api.github.com/repos/${repo}/tags?per_page=1`,
+    ];
+
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, opts);
+        if (!res.ok) continue;
+        const json = await res.json();
+        const list = Array.isArray(json) ? json : [json];
+        const item = list.find((r) => r && !r.draft) || list[0];
+        if (!item) continue;
+
+        ver = item.tag_name || item.name || null;
+        if (Array.isArray(item.assets)) {
+          const exe =
+            item.assets.find((a) => /^Numpad2Arrow\.exe$/i.test(a.name)) ||
+            item.assets.find((a) => /\.exe$/i.test(a.name));
+          if (exe && exe.browser_download_url) setupUrl = exe.browser_download_url;
+        }
+
+        if (list.some((r) => Array.isArray(r.assets))) {
+          totalDownloads = list.reduce(
+            (sum, rel) =>
+              sum +
+              (Array.isArray(rel.assets)
+                ? rel.assets.reduce((s, a) => s + (a.download_count || 0), 0)
+                : 0),
+            0
+          );
+        }
+        if (ver) break;
+      } catch {
+        // Try next fallback endpoint
       }
-      if (ver) break;
-    } catch {
-      // Try next fallback endpoint
     }
   }
 
