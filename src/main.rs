@@ -34,13 +34,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CreateIconFromResourceEx,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetMenuItemBitmaps, SetWindowsHookExW, TrackPopupMenu,
-    TranslateMessage, UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuItemBitmaps, SetTimer, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use config::{is_valid_numpad_non_extended, AppConfig};
@@ -82,6 +83,7 @@ static mut MAIN_HWND: HWND = null_mut();
 static mut HOOK_HANDLE: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK = null_mut();
 static mut ICON_ON: HICON = null_mut();
 static mut ICON_OFF: HICON = null_mut();
+static mut TASKBAR_CREATED_MSG: u32 = 0;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -178,7 +180,7 @@ unsafe fn load_small_icon_from_ico(ico: &[u8]) -> HICON {
     )
 }
 
-unsafe fn update_tray(nid_action: u32) {
+unsafe fn update_tray(nid_action: u32) -> bool {
     let enabled = ENABLED.load(Ordering::Relaxed);
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -190,7 +192,7 @@ unsafe fn update_tray(nid_action: u32) {
     let cfg = get_config_copy();
     let t = tr(resolve_lang(&cfg.language));
     copy_tip(&mut nid.szTip, if enabled { t.tray_on } else { t.tray_off });
-    Shell_NotifyIconW(nid_action, &nid);
+    Shell_NotifyIconW(nid_action, &nid) != 0
 }
 
 unsafe fn ensure_numlock_off() {
@@ -260,22 +262,45 @@ fn toggle_startup() {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     } else if let Ok(exe) = std::env::current_exe() {
-        let tr = format!("\"{}\"", exe.display());
-        let _ = Command::new("schtasks.exe")
-            .args([
-                "/Create",
-                "/TN",
-                "numpad2arrow",
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let xml_path = std::env::temp_dir().join("numpad2arrow_task.xml");
+        let exe_str = exe.display().to_string();
+        let dir_str = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+            <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+              <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\r\n\
+              <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n\
+              <Settings>\r\n\
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+                <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+                <Enabled>true</Enabled>\r\n\
+              </Settings>\r\n\
+              <Actions Context=\"Author\"><Exec><Command>\"{}\"</Command><Arguments>--autostart</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions>\r\n\
+            </Task>",
+            exe_str.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+            dir_str.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+        );
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain(xml.encode_utf16())
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        if std::fs::write(&xml_path, utf16).is_ok() {
+            let xml_arg = xml_path.display().to_string();
+            let _ = Command::new("schtasks.exe")
+                .args(["/Create", "/TN", "numpad2arrow", "/XML", &xml_arg, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = std::fs::remove_file(&xml_path);
+        } else {
+            let tr = format!("\"{}\"", exe_str);
+            let _ = Command::new("schtasks.exe")
+                .args(["/Create", "/TN", "numpad2arrow", "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
     }
     STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
 }
@@ -613,7 +638,16 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SHOW_PANEL => {
+            if !update_tray(NIM_MODIFY) {
+                let _ = update_tray(NIM_ADD);
+            }
             show_panel();
+            0
+        }
+        WM_TIMER => {
+            if wparam == 1 && update_tray(NIM_ADD) {
+                KillTimer(hwnd, 1);
+            }
             0
         }
         WM_UPDATE_RESULT => {
@@ -688,7 +722,15 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if TASKBAR_CREATED_MSG != 0 && msg == TASKBAR_CREATED_MSG {
+                if !update_tray(NIM_ADD) {
+                    SetTimer(MAIN_HWND, 1, 1500, None);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -717,7 +759,9 @@ fn main() {
         STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
 
         let cfg = AppConfig::load();
-        let show_on_start = cfg.show_panel_on_start
+        let is_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
+        let show_on_start = !is_autostart
+            || cfg.show_panel_on_start
             || std::env::args().any(|a| a.eq_ignore_ascii_case("--show-panel"));
         let auto_upd = cfg.auto_check_update;
         let auto_nl = cfg.auto_numlock_off;
@@ -758,6 +802,8 @@ fn main() {
             hinstance,
             null(),
         );
+        let tb_msg = wide("TaskbarCreated");
+        TASKBAR_CREATED_MSG = RegisterWindowMessageW(tb_msg.as_ptr());
         ChangeWindowMessageFilterEx(MAIN_HWND, WM_SHOW_PANEL, MSGFLT_ALLOW, null_mut());
 
         init_panel(
@@ -806,7 +852,9 @@ fn main() {
             },
         );
 
-        update_tray(NIM_ADD);
+        if !update_tray(NIM_ADD) {
+            SetTimer(MAIN_HWND, 1, 1500, None);
+        }
         if auto_nl {
             ensure_numlock_off();
         }

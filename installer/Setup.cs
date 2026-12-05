@@ -13,7 +13,7 @@ namespace Numpad2ArrowSetup
     {
         private const string AppName = "Numpad Arrow";
         private const string FolderName = "numpad2arrow";
-        private const string AppVersion = "1.0.0";
+        private const string AppVersion = "1.0.1";
         private const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\numpad2arrow";
         private static readonly string DefaultInstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), FolderName);
@@ -87,6 +87,42 @@ namespace Numpad2ArrowSetup
                 try { p.Kill(); p.WaitForExit(3000); } catch { }
             }
             System.Threading.Thread.Sleep(150);
+        }
+
+        internal static void CreateStartupTask(string exePath)
+        {
+            string xmlPath = Path.Combine(Path.GetTempPath(), "numpad2arrow_task.xml");
+            try
+            {
+                string escapedExe = System.Security.SecurityElement.Escape(exePath);
+                string escapedDir = System.Security.SecurityElement.Escape(Path.GetDirectoryName(exePath) ?? "");
+                string xml =
+                    "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                    "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                    "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\r\n" +
+                    "  <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                    "  <Settings>\r\n" +
+                    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                    "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                    "    <Enabled>true</Enabled>\r\n" +
+                    "  </Settings>\r\n" +
+                    "  <Actions Context=\"Author\"><Exec><Command>\"" + escapedExe + "\"</Command><Arguments>--autostart</Arguments><WorkingDirectory>" + escapedDir + "</WorkingDirectory></Exec></Actions>\r\n" +
+                    "</Task>";
+                File.WriteAllText(xmlPath, xml, System.Text.Encoding.Unicode);
+                RunHidden("schtasks.exe", "/Create /TN \"numpad2arrow\" /XML \"" + xmlPath + "\" /F");
+            }
+            catch
+            {
+                RunHidden("schtasks.exe",
+                    "/Create /TN \"numpad2arrow\" /TR \"\\\"" + exePath + "\\\"\" /SC ONLOGON /RL HIGHEST /F");
+            }
+            finally
+            {
+                TryDeleteFile(xmlPath);
+            }
         }
 
         internal static void RunHidden(string exe, string args)
@@ -438,8 +474,7 @@ namespace Numpad2ArrowSetup
 
                     if (_chkStartup.Checked)
                     {
-                        RunHidden("schtasks.exe",
-                            "/Create /TN \"numpad2arrow\" /TR \"\\\"" + exeDest + "\\\"\" /SC ONLOGON /RL HIGHEST /F");
+                        CreateStartupTask(exeDest);
                     }
 
                     using (var key = Registry.LocalMachine.CreateSubKey(UninstallRegPath))
