@@ -13,7 +13,7 @@ namespace Numpad2ArrowSetup
     {
         private const string AppName = "Numpad Arrow";
         private const string FolderName = "numpad2arrow";
-        private const string AppVersion = "1.0.1";
+        private const string AppVersion = "1.0.2";
         private const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\numpad2arrow";
         private static readonly string DefaultInstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), FolderName);

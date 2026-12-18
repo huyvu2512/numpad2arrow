@@ -10,7 +10,7 @@ use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -22,7 +22,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+    THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, VK_DIVIDE, VK_DOWN, VK_LEFT, VK_NUMLOCK, VK_RIGHT, VK_UP,
@@ -34,14 +37,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CreateIconFromResourceEx,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetMenuItemBitmaps, SetTimer, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MSGFLT_ALLOW, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, MessageBoxW, PeekMessageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuItemBitmaps, SetTimer, SetWindowsHookExW, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_NOREMOVE, SM_CXSMICON, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
 };
 
 use config::{is_valid_numpad_non_extended, AppConfig};
@@ -57,6 +60,7 @@ const WM_TOGGLE_HOOK: u32 = WM_APP + 2;
 const WM_REBIND_DONE: u32 = WM_APP + 3;
 const WM_UPDATE_RESULT: u32 = WM_APP + 4;
 const WM_SHOW_PANEL: u32 = WM_APP + 5;
+const WM_SEND_KEY: u32 = WM_APP + 6;
 
 const IDM_PANEL: usize = 1001;
 const IDM_TOGGLE: usize = 1002;
@@ -76,6 +80,16 @@ static ICON_OFF_BYTES: &[u8] = include_bytes!("../assets/logo_off.ico");
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static STARTUP_CACHED: AtomicBool = AtomicBool::new(false);
 static REBINDING: AtomicBool = AtomicBool::new(false);
+static SCAN_UP: AtomicU32 = AtomicU32::new(0x48);
+static SCAN_DOWN: AtomicU32 = AtomicU32::new(0x4C);
+static SCAN_LEFT: AtomicU32 = AtomicU32::new(0x4B);
+static SCAN_RIGHT: AtomicU32 = AtomicU32::new(0x4D);
+static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x78);
+static LOCK_OTHER_NUMPAD: AtomicBool = AtomicBool::new(true);
+static HELD_ARROWS: AtomicU8 = AtomicU8::new(0);
+static HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
+static SENDER_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static CONFIG: Mutex<Option<AppConfig>> = Mutex::new(None);
 static PENDING_UPDATE: Mutex<Option<(bool, Option<(String, String)>, String)>> = Mutex::new(None);
 
@@ -104,7 +118,17 @@ fn get_config_copy() -> AppConfig {
         .unwrap_or_default()
 }
 
+fn sync_hook_atomics(cfg: &AppConfig) {
+    SCAN_UP.store(cfg.scan_up, Ordering::Relaxed);
+    SCAN_DOWN.store(cfg.scan_down, Ordering::Relaxed);
+    SCAN_LEFT.store(cfg.scan_left, Ordering::Relaxed);
+    SCAN_RIGHT.store(cfg.scan_right, Ordering::Relaxed);
+    HOTKEY_VK.store(cfg.hotkey_vk, Ordering::Relaxed);
+    LOCK_OTHER_NUMPAD.store(cfg.lock_other_numpad, Ordering::Relaxed);
+}
+
 fn save_config(cfg: AppConfig) {
+    sync_hook_atomics(&cfg);
     cfg.save();
     if let Ok(mut g) = CONFIG.lock() {
         *g = Some(cfg);
@@ -242,6 +266,86 @@ unsafe fn send_arrow_key(vk: u16, scan: u16, is_key_up: bool) {
     SendInput(1, &input, size_of::<INPUT>() as i32);
 }
 
+unsafe fn send_arrow_async(vk: u16, scan: u16, is_key_up: bool) {
+    let tid = SENDER_TID.load(Ordering::Acquire);
+    if tid != 0 {
+        let packed = (vk as usize) | ((scan as usize) << 16);
+        let up = if is_key_up { 1isize } else { 0isize };
+        if PostThreadMessageW(tid, WM_SEND_KEY, packed, up) != 0 {
+            return;
+        }
+    }
+    send_arrow_key(vk, scan, is_key_up);
+}
+
+unsafe fn release_held_arrows() {
+    let held = HELD_ARROWS.swap(0, Ordering::Relaxed);
+    if held == 0 {
+        return;
+    }
+    let pairs = [
+        (1u8, VK_UP, 0x48u16),
+        (2u8, VK_DOWN, 0x50u16),
+        (4u8, VK_LEFT, 0x4Bu16),
+        (8u8, VK_RIGHT, 0x4Du16),
+    ];
+    for (bit, vk, scan) in pairs {
+        if (held & bit) != 0 {
+            send_arrow_async(vk, scan, true);
+        }
+    }
+}
+
+fn spawn_sender_thread() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+    std::thread::spawn(move || unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        SENDER_TID.store(tid, Ordering::Release);
+        let _ = tx.send(tid);
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_SEND_KEY {
+                let vk = (msg.wParam & 0xFFFF) as u16;
+                let scan = ((msg.wParam >> 16) & 0xFFFF) as u16;
+                let is_up = msg.lParam != 0;
+                send_arrow_key(vk, scan, is_up);
+            }
+        }
+        SENDER_TID.store(0, Ordering::Release);
+    });
+    let _ = rx.recv();
+}
+
+fn spawn_hook_thread(hinstance: windows_sys::Win32::Foundation::HMODULE) -> bool {
+    let hinst_raw = hinstance as usize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    std::thread::spawn(move || unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        let h = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(hook_proc),
+            hinst_raw as windows_sys::Win32::Foundation::HMODULE,
+            0,
+        );
+        if h.is_null() {
+            let _ = tx.send(false);
+            return;
+        }
+        HOOK_HANDLE = h;
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::Release);
+        let _ = tx.send(true);
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        UnhookWindowsHookEx(h);
+        HOOK_HANDLE = null_mut();
+        HOOK_TID.store(0, Ordering::Release);
+    });
+    rx.recv().unwrap_or(false)
+}
+
 fn query_startup_task() -> bool {
     Command::new("schtasks.exe")
         .args(["/Query", "/TN", "numpad2arrow"])
@@ -342,7 +446,9 @@ fn toggle_enabled_fn() {
     unsafe {
         let next = !ENABLED.load(Ordering::Relaxed);
         ENABLED.store(next, Ordering::Relaxed);
-        if next && get_config_copy().auto_numlock_off {
+        if !next {
+            release_held_arrows();
+        } else if get_config_copy().auto_numlock_off {
             ensure_numlock_off();
         }
         update_tray(NIM_MODIFY);
@@ -523,6 +629,68 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookAction {
+    Pass,
+    Suppress,
+    SendArrow { vk: u16, scan: u16, is_up: bool },
+}
+
+#[inline(always)]
+fn decide_hook_action(vk: u32, scan: u32, is_extended: bool, is_up: bool) -> HookAction {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return HookAction::Pass;
+    }
+
+    let lock_other = LOCK_OTHER_NUMPAD.load(Ordering::Relaxed);
+    if !is_extended {
+        let mapped = if scan == SCAN_UP.load(Ordering::Relaxed) {
+            Some((VK_UP, 0x48u16, 1u8))
+        } else if scan == SCAN_DOWN.load(Ordering::Relaxed) {
+            Some((VK_DOWN, 0x50u16, 2u8))
+        } else if scan == SCAN_LEFT.load(Ordering::Relaxed) {
+            Some((VK_LEFT, 0x4Bu16, 4u8))
+        } else if scan == SCAN_RIGHT.load(Ordering::Relaxed) {
+            Some((VK_RIGHT, 0x4Du16, 8u8))
+        } else {
+            None
+        };
+
+        if let Some((arrow_vk, arrow_scan, bit)) = mapped {
+            if is_up {
+                HELD_ARROWS.fetch_and(!bit, Ordering::Relaxed);
+                return HookAction::SendArrow {
+                    vk: arrow_vk,
+                    scan: arrow_scan,
+                    is_up: true,
+                };
+            }
+            let prev = HELD_ARROWS.fetch_or(bit, Ordering::Relaxed);
+            let is_repeat = (prev & bit) != 0;
+            if !is_repeat || prev.count_ones() <= 1 {
+                return HookAction::SendArrow {
+                    vk: arrow_vk,
+                    scan: arrow_scan,
+                    is_up: false,
+                };
+            }
+            return HookAction::Suppress;
+        }
+
+        if lock_other && is_valid_numpad_non_extended(scan) {
+            return HookAction::Suppress;
+        }
+    } else if lock_other && scan == 0x1C {
+        return HookAction::Suppress;
+    }
+
+    if lock_other && (vk == VK_DIVIDE as u32 || vk == VK_NUMLOCK as u32) {
+        return HookAction::Suppress;
+    }
+
+    HookAction::Pass
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam as u32;
@@ -563,43 +731,24 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 }
 
-                let cfg = get_config_copy();
-                if kb.vkCode == cfg.hotkey_vk && is_down {
-                    if !MAIN_HWND.is_null() {
-                        PostMessageW(MAIN_HWND, WM_TOGGLE_HOOK, 0, 0);
+                let hotkey_vk = HOTKEY_VK.load(Ordering::Relaxed);
+                if kb.vkCode == hotkey_vk {
+                    if is_down {
+                        if !HOTKEY_HELD.swap(true, Ordering::Relaxed) && !MAIN_HWND.is_null() {
+                            PostMessageW(MAIN_HWND, WM_TOGGLE_HOOK, 0, 0);
+                        }
+                    } else {
+                        HOTKEY_HELD.store(false, Ordering::Relaxed);
                     }
-                } else if ENABLED.load(Ordering::Relaxed) {
+                } else {
                     let is_extended = (kb.flags & LLKHF_EXTENDED) != 0;
-
-                    if !is_extended {
-                        let mapped = if kb.scanCode == cfg.scan_up {
-                            Some((VK_UP, 0x48))
-                        } else if kb.scanCode == cfg.scan_down {
-                            Some((VK_DOWN, 0x50))
-                        } else if kb.scanCode == cfg.scan_left {
-                            Some((VK_LEFT, 0x4B))
-                        } else if kb.scanCode == cfg.scan_right {
-                            Some((VK_RIGHT, 0x4D))
-                        } else {
-                            None
-                        };
-
-                        if let Some((vk, scan)) = mapped {
-                            send_arrow_key(vk, scan, is_up);
+                    match decide_hook_action(kb.vkCode, kb.scanCode, is_extended, is_up) {
+                        HookAction::Pass => {}
+                        HookAction::Suppress => return 1,
+                        HookAction::SendArrow { vk, scan, is_up } => {
+                            send_arrow_async(vk, scan, is_up);
                             return 1;
                         }
-
-                        if cfg.lock_other_numpad && is_valid_numpad_non_extended(kb.scanCode) {
-                            return 1;
-                        }
-                    } else if cfg.lock_other_numpad && kb.scanCode == 0x1C {
-                        return 1;
-                    }
-
-                    if cfg.lock_other_numpad
-                        && (kb.vkCode == VK_DIVIDE as u32 || kb.vkCode == VK_NUMLOCK as u32)
-                    {
-                        return 1;
                     }
                 }
             }
@@ -865,8 +1014,8 @@ fn main() {
             trigger_update_check(true);
         }
 
-        HOOK_HANDLE = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hinstance, 0);
-        if HOOK_HANDLE.is_null() {
+        spawn_sender_thread();
+        if !spawn_hook_thread(hinstance) {
             let t = tr(resolve_lang(&get_config_copy().language));
             let msg = wide(t.hook_err);
             let title = wide("Numpad Arrow");
@@ -880,11 +1029,96 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        UnhookWindowsHookEx(HOOK_HANDLE);
+        release_held_arrows();
+        let htid = HOOK_TID.load(Ordering::Acquire);
+        if htid != 0 {
+            PostThreadMessageW(htid, WM_QUIT, 0, 0);
+        }
+        let stid = SENDER_TID.load(Ordering::Acquire);
+        if stid != 0 {
+            PostThreadMessageW(stid, WM_QUIT, 0, 0);
+        }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = MAIN_HWND;
         nid.uID = 1;
         Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_multi_key_diagonal_and_wasd_zero_drop() {
+        ENABLED.store(true, Ordering::Relaxed);
+        HELD_ARROWS.store(0, Ordering::Relaxed);
+        sync_hook_atomics(&AppConfig::default());
+
+        // Hold Numpad 8 (Up) + Numpad 6 (Right) simultaneously
+        assert_eq!(
+            decide_hook_action(0x68, 0x48, false, false),
+            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
+        );
+        assert_eq!(
+            decide_hook_action(0x66, 0x4D, false, false),
+            HookAction::SendArrow { vk: VK_RIGHT, scan: 0x4D, is_up: false }
+        );
+
+        // Auto-repeat while holding 2 movement keys must be suppressed (no SendInput flood)
+        assert_eq!(decide_hook_action(0x66, 0x4D, false, false), HookAction::Suppress);
+        assert_eq!(decide_hook_action(0x68, 0x48, false, false), HookAction::Suppress);
+
+        // Press S, W, D, A, E, Q, C, Shift while holding 2+ movement keys -> ALL must Pass immediately
+        let game_keys: &[(u32, u32)] = &[
+            (0x53, 0x1F), // S
+            (0x57, 0x11), // W
+            (0x44, 0x20), // D
+            (0x41, 0x1E), // A
+            (0x45, 0x12), // E
+            (0x51, 0x10), // Q
+            (0x43, 0x2E), // C
+            (0xA0, 0x2A), // LShift
+        ];
+        for &(vk, sc) in game_keys {
+            assert_eq!(decide_hook_action(vk, sc, false, false), HookAction::Pass);
+            assert_eq!(decide_hook_action(vk, sc, false, true), HookAction::Pass);
+        }
+
+        // Release both movement keys -> exact KEYUP sent and HELD_ARROWS cleared
+        assert_eq!(
+            decide_hook_action(0x66, 0x4D, false, true),
+            HookAction::SendArrow { vk: VK_RIGHT, scan: 0x4D, is_up: true }
+        );
+        assert_eq!(
+            decide_hook_action(0x68, 0x48, false, true),
+            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: true }
+        );
+        assert_eq!(HELD_ARROWS.load(Ordering::Relaxed), 0);
+
+        // Single-key hold repeat still works (e.g. scrolling in browser/Notepad)
+        assert_eq!(
+            decide_hook_action(0x68, 0x48, false, false),
+            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
+        );
+        assert_eq!(
+            decide_hook_action(0x68, 0x48, false, false),
+            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
+        );
+        assert_eq!(
+            decide_hook_action(0x68, 0x48, false, true),
+            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: true }
+        );
+
+        // Latency benchmark: 100,000 events must finish in well under 50ms
+        let start = Instant::now();
+        for i in 0..100_000u32 {
+            let (vk, sc) = game_keys[(i as usize) % game_keys.len()];
+            assert_eq!(decide_hook_action(vk, sc, false, (i & 1) != 0), HookAction::Pass);
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() < 50, "Hook path too slow: {:?}", elapsed);
     }
 }
