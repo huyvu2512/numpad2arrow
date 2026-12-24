@@ -28,12 +28,16 @@ export default async function handler(req, res) {
     }
 
     let downloadUrl = null;
+    let sha256 = null;
     if (Array.isArray(latest.assets)) {
       const exe =
         latest.assets.find((a) => /^Numpad2Arrow\.exe$/i.test(a.name)) ||
         latest.assets.find((a) => /\.exe$/i.test(a.name));
       if (exe && exe.browser_download_url) {
         downloadUrl = exe.browser_download_url;
+      }
+      if (exe && typeof exe.digest === "string" && exe.digest.startsWith("sha256:")) {
+        sha256 = exe.digest.slice(7).toLowerCase();
       }
     }
 
@@ -50,6 +54,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       version: latest.tag_name || latest.name || "v1.0.0",
       downloadUrl,
+      sha256,
       totalDownloads,
     });
   } catch (err) {

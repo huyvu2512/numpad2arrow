@@ -13,7 +13,7 @@ namespace Numpad2ArrowSetup
     {
         private const string AppName = "Numpad Arrow";
         private const string FolderName = "numpad2arrow";
-        private const string AppVersion = "1.0.2";
+        private const string AppVersion = "1.0.3";
         private const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\numpad2arrow";
         private static readonly string DefaultInstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), FolderName);
@@ -29,8 +29,126 @@ namespace Numpad2ArrowSetup
                 RunUninstall();
                 return;
             }
+            if (args.Length > 0 && args[0].Equals("/update", StringComparison.OrdinalIgnoreCase))
+            {
+                string targetDir = args.Length > 1 ? args[1] : null;
+                RunSilentUpdate(targetDir);
+                return;
+            }
 
             Application.Run(new SetupForm());
+        }
+
+        private static void RunSilentUpdate(string targetDir)
+        {
+            var t = GetTexts(DetectLang());
+            try
+            {
+                string installDir = targetDir;
+                if (string.IsNullOrWhiteSpace(installDir))
+                {
+                    using (var key = Registry.LocalMachine.OpenSubKey(UninstallRegPath))
+                    {
+                        installDir = key != null ? key.GetValue("InstallLocation") as string : null;
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(installDir))
+                {
+                    installDir = DefaultInstallDir;
+                }
+                installDir = installDir.Trim().TrimEnd('\\');
+
+                KillRunningApp();
+                Directory.CreateDirectory(installDir);
+
+                string exeDest = Path.Combine(installDir, "Numpad2Arrow.exe");
+                string icoDest = Path.Combine(installDir, "logo.ico");
+                string uninstDest = Path.Combine(installDir, "Uninstall.exe");
+                string selfPath = Process.GetCurrentProcess().MainModule.FileName;
+
+                ExtractResourceTo("Numpad2Arrow.exe", exeDest);
+                ExtractResourceTo("logo.ico", icoDest);
+                ExtractResourceTo("enable_numpad_arrows.reg", Path.Combine(installDir, "enable_numpad_arrows.reg"));
+                ExtractResourceTo("restore_default.reg", Path.Combine(installDir, "restore_default.reg"));
+
+                if (!string.Equals(selfPath, uninstDest, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Copy(selfPath, uninstDest, true);
+                }
+
+                // Refresh startup task only if user already has it enabled
+                if (HasStartupTask())
+                {
+                    CreateStartupTask(exeDest);
+                }
+
+                using (var key = Registry.LocalMachine.CreateSubKey(UninstallRegPath))
+                {
+                    key.SetValue("DisplayName", AppName);
+                    key.SetValue("DisplayVersion", AppVersion);
+                    key.SetValue("Publisher", "Huy Vu");
+                    key.SetValue("DisplayIcon", icoDest);
+                    key.SetValue("InstallLocation", installDir);
+                    key.SetValue("UninstallString", "\"" + uninstDest + "\" /uninstall");
+                    key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                    key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                }
+
+                Process.Start(new ProcessStartInfo(exeDest, "--show-panel") { WorkingDirectory = installDir });
+
+                // Clean up temporary updater exe if running from TEMP
+                string tempRoot = Path.GetTempPath().TrimEnd('\\');
+                if (selfPath.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("cmd.exe",
+                            "/c ping 127.0.0.1 -n 3 >nul & del /f /q \"" + selfPath + "\"")
+                        {
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        });
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(t.Fail + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        internal static bool HasStartupTask()
+        {
+            try
+            {
+                using (var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Query /TN \"numpad2arrow\"")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                }))
+                {
+                    if (p != null)
+                    {
+                        p.WaitForExit(3000);
+                        return p.ExitCode == 0;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        internal static void ExtractResourceTo(string name, string destPath)
+        {
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            {
+                if (s == null) throw new Exception("Missing embedded resource: " + name);
+                using (FileStream fs = File.Create(destPath))
+                {
+                    s.CopyTo(fs);
+                }
+            }
         }
 
         private static void RunUninstall()
@@ -46,13 +164,15 @@ namespace Numpad2ArrowSetup
             KillRunningApp();
             RunHidden("schtasks.exe", "/Delete /TN \"numpad2arrow\" /F");
 
-            string startMenuDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), AppName);
-            TryDeleteDir(startMenuDir);
+            TryDeleteDir(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), FolderName));
+            TryDeleteDir(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), AppName));
 
-            string desktopLnk = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppName + ".lnk");
-            TryDeleteFile(desktopLnk);
+            TryDeleteFile(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppName + ".lnk"));
+            TryDeleteFile(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "numpad2arrow.lnk"));
 
             try { Registry.LocalMachine.DeleteSubKeyTree(UninstallRegPath, false); } catch { }
 

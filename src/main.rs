@@ -18,9 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
-};
+use windows_sys::Win32::Graphics::Gdi::DeleteObject;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
@@ -53,7 +51,7 @@ use ui::{
     clear_rebind, current_rebind, init_panel, refresh_panel, set_update_status, show_panel,
     PanelCallbacks, RebindTarget,
 };
-use updater::{check_github_release, UpdateCheckResult};
+use updater::{check_github_release, download_update_file, ReleaseInfo, UpdateCheckResult};
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_TOGGLE_HOOK: u32 = WM_APP + 2;
@@ -61,6 +59,8 @@ const WM_REBIND_DONE: u32 = WM_APP + 3;
 const WM_UPDATE_RESULT: u32 = WM_APP + 4;
 const WM_SHOW_PANEL: u32 = WM_APP + 5;
 const WM_SEND_KEY: u32 = WM_APP + 6;
+const WM_UPDATE_PROGRESS: u32 = WM_APP + 7;
+const WM_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 8;
 
 const IDM_PANEL: usize = 1001;
 const IDM_TOGGLE: usize = 1002;
@@ -79,7 +79,9 @@ static ICON_OFF_BYTES: &[u8] = include_bytes!("../assets/logo_off.ico");
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static STARTUP_CACHED: AtomicBool = AtomicBool::new(false);
+static DRIVER_CACHED: AtomicBool = AtomicBool::new(false);
 static REBINDING: AtomicBool = AtomicBool::new(false);
+static UPDATING: AtomicBool = AtomicBool::new(false);
 static SCAN_UP: AtomicU32 = AtomicU32::new(0x48);
 static SCAN_DOWN: AtomicU32 = AtomicU32::new(0x4C);
 static SCAN_LEFT: AtomicU32 = AtomicU32::new(0x4B);
@@ -87,11 +89,18 @@ static SCAN_RIGHT: AtomicU32 = AtomicU32::new(0x4D);
 static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x78);
 static LOCK_OTHER_NUMPAD: AtomicBool = AtomicBool::new(true);
 static HELD_ARROWS: AtomicU8 = AtomicU8::new(0);
+static LAST_ARROW_TICK: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 static HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
 static SENDER_TID: AtomicU32 = AtomicU32::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static CONFIG: Mutex<Option<AppConfig>> = Mutex::new(None);
-static PENDING_UPDATE: Mutex<Option<(bool, Option<(String, String)>, String)>> = Mutex::new(None);
+static PENDING_UPDATE: Mutex<Option<(bool, Option<ReleaseInfo>, String)>> = Mutex::new(None);
+static PENDING_DL_RESULT: Mutex<Option<(Result<String, String>, String)>> = Mutex::new(None);
 
 static mut MAIN_HWND: HWND = null_mut();
 static mut HOOK_HANDLE: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK = null_mut();
@@ -128,10 +137,35 @@ fn sync_hook_atomics(cfg: &AppConfig) {
 }
 
 fn save_config(cfg: AppConfig) {
+    let keys_changed = SCAN_UP.load(Ordering::Relaxed) != cfg.scan_up
+        || SCAN_DOWN.load(Ordering::Relaxed) != cfg.scan_down
+        || SCAN_LEFT.load(Ordering::Relaxed) != cfg.scan_left
+        || SCAN_RIGHT.load(Ordering::Relaxed) != cfg.scan_right;
     sync_hook_atomics(&cfg);
     cfg.save();
-    if let Ok(mut g) = CONFIG.lock() {
-        *g = Some(cfg);
+    let had_prev = if let Ok(mut g) = CONFIG.lock() {
+        let existed = g.is_some();
+        *g = Some(cfg.clone());
+        existed
+    } else {
+        false
+    };
+    if had_prev && keys_changed && is_driver_mode_enabled() {
+        let hex = build_scancode_map_hex(cfg.scan_up, cfg.scan_down, cfg.scan_left, cfg.scan_right);
+        let _ = Command::new("reg.exe")
+            .args([
+                "add",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layout",
+                "/v",
+                "Scancode Map",
+                "/t",
+                "REG_BINARY",
+                "/d",
+                &hex,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 }
 
@@ -409,7 +443,76 @@ fn toggle_startup() {
     STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
 }
 
+fn query_driver_mode() -> bool {
+    Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layout",
+            "/v",
+            "Scancode Map",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn is_driver_mode_enabled() -> bool {
+    DRIVER_CACHED.load(Ordering::Relaxed)
+}
+
+fn build_scancode_map_hex(up: u32, down: u32, left: u32, right: u32) -> String {
+    // Scancode Map format:
+    // 8 bytes zero header | 4 bytes entry count (5 = 4 mappings + null terminator) |
+    // each entry: 2 bytes target (LE: 0x48 0xE0 = E048 Up) + 2 bytes source (LE: scan 0x00) |
+    // 4 bytes null terminator
+    format!(
+        "00000000000000000500000048e0{:02x}0050e0{:02x}004be0{:02x}004de0{:02x}0000000000",
+        up & 0xFF,
+        down & 0xFF,
+        left & 0xFF,
+        right & 0xFF
+    )
+}
+
+fn toggle_driver_mode() {
+    let cfg = get_config_copy();
+    let t = tr(resolve_lang(&cfg.language));
+    let key = r"HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layout";
+    let currently_on = is_driver_mode_enabled();
+    let ok = if currently_on {
+        Command::new("reg.exe")
+            .args(["delete", key, "/v", "Scancode Map", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        let hex = build_scancode_map_hex(cfg.scan_up, cfg.scan_down, cfg.scan_left, cfg.scan_right);
+        Command::new("reg.exe")
+            .args(["add", key, "/v", "Scancode Map", "/t", "REG_BINARY", "/d", &hex, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    DRIVER_CACHED.store(query_driver_mode(), Ordering::Relaxed);
+    unsafe {
+        let cap = wide("Numpad Arrow");
+        if ok {
+            let msg = wide(if currently_on { t.driver_off_msg } else { t.driver_on_msg });
+            MessageBoxW(MAIN_HWND, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        } else {
+            let msg = wide(t.driver_err_msg);
+            MessageBoxW(MAIN_HWND, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
 fn trigger_update_check(silent_if_ok: bool) {
+    if UPDATING.load(Ordering::Relaxed) {
+        return;
+    }
     let cfg = get_config_copy();
     let t = tr(resolve_lang(&cfg.language));
     let repo = cfg.github_repo;
@@ -419,11 +522,10 @@ fn trigger_update_check(silent_if_ok: bool) {
     std::thread::spawn(move || {
         let res = check_github_release(&repo, env!("CARGO_PKG_VERSION"));
         let payload = match res {
-            UpdateCheckResult::UpdateAvailable(info) => (
-                silent_if_ok,
-                Some((info.version.clone(), info.html_url)),
-                format!("{}: {}", t.update_found_short, info.version),
-            ),
+            UpdateCheckResult::UpdateAvailable(info) => {
+                let status = format!("{}: {}", t.update_found_short, info.version);
+                (silent_if_ok, Some(info), status)
+            }
             UpdateCheckResult::UpToDate(tag) => (
                 silent_if_ok,
                 None,
@@ -442,6 +544,44 @@ fn trigger_update_check(silent_if_ok: bool) {
     });
 }
 
+fn start_auto_update(info: ReleaseInfo) {
+    if UPDATING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let cfg = get_config_copy();
+    let t = tr(resolve_lang(&cfg.language));
+    set_update_status(format!("{} 0%", t.updating_dl));
+
+    std::thread::spawn(move || {
+        let safe_ver: String = info
+            .version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        let dest = std::env::temp_dir().join(format!("Numpad2Arrow-Update-{safe_ver}.exe"));
+        let res = download_update_file(
+            &info.download_url,
+            &dest,
+            info.sha256.as_deref(),
+            |pct| unsafe {
+                if !MAIN_HWND.is_null() {
+                    PostMessageW(MAIN_HWND, WM_UPDATE_PROGRESS, pct as WPARAM, 0);
+                }
+            },
+        );
+        let outcome = res.map(|_| dest.display().to_string());
+        if let Ok(mut g) = PENDING_DL_RESULT.lock() {
+            *g = Some((outcome, info.html_url));
+        }
+        UPDATING.store(false, Ordering::Relaxed);
+        unsafe {
+            if !MAIN_HWND.is_null() {
+                PostMessageW(MAIN_HWND, WM_UPDATE_DOWNLOAD_DONE, 0, 0);
+            }
+        }
+    });
+}
+
 fn toggle_enabled_fn() {
     unsafe {
         let next = !ENABLED.load(Ordering::Relaxed);
@@ -454,74 +594,6 @@ fn toggle_enabled_fn() {
         update_tray(NIM_MODIFY);
         refresh_panel();
     }
-}
-
-unsafe fn make_menu_icon(kind: u8) -> HBITMAP {
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = 16;
-    bmi.bmiHeader.biHeight = -16; // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    let mut bits: *mut core::ffi::c_void = null_mut();
-    let hbmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if hbmp.is_null() || bits.is_null() {
-        return null_mut();
-    }
-
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, 16 * 16);
-    px.fill(0);
-    let white: u32 = 0xFFE8_EAED;
-    let mut plot = |x: i32, y: i32| {
-        if (0..16).contains(&x) && (0..16).contains(&y) {
-            px[(y * 16 + x) as usize] = white;
-        }
-    };
-
-    match kind {
-        0 => {
-            // Dashboard/Panel icon (grid box)
-            for i in 2..=13 {
-                plot(i, 2);
-                plot(i, 13);
-                plot(2, i);
-                plot(13, i);
-                plot(7, i);
-            }
-            for i in 7..=13 {
-                plot(i, 7);
-            }
-        }
-        1 => {
-            // Refresh / Update circular arrow icon
-            for i in 4..=11 {
-                plot(i, 3);
-                plot(i, 12);
-            }
-            for i in 5..=10 {
-                plot(3, i);
-                plot(12, i);
-            }
-            plot(10, 2);
-            plot(11, 3);
-            plot(10, 4);
-            plot(5, 11);
-            plot(4, 12);
-            plot(5, 13);
-        }
-        2 => {
-            // Exit X icon
-            for i in 3..=12 {
-                plot(i, i);
-                plot(15 - i, i);
-            }
-        }
-        _ => {}
-    }
-
-    hbmp
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {
@@ -637,7 +709,7 @@ enum HookAction {
 }
 
 #[inline(always)]
-fn decide_hook_action(vk: u32, scan: u32, is_extended: bool, is_up: bool) -> HookAction {
+fn decide_hook_action(vk: u32, scan: u32, is_extended: bool, is_up: bool, tick_ms: u32) -> HookAction {
     if !ENABLED.load(Ordering::Relaxed) {
         return HookAction::Pass;
     }
@@ -645,18 +717,18 @@ fn decide_hook_action(vk: u32, scan: u32, is_extended: bool, is_up: bool) -> Hoo
     let lock_other = LOCK_OTHER_NUMPAD.load(Ordering::Relaxed);
     if !is_extended {
         let mapped = if scan == SCAN_UP.load(Ordering::Relaxed) {
-            Some((VK_UP, 0x48u16, 1u8))
+            Some((VK_UP, 0x48u16, 1u8, 0usize))
         } else if scan == SCAN_DOWN.load(Ordering::Relaxed) {
-            Some((VK_DOWN, 0x50u16, 2u8))
+            Some((VK_DOWN, 0x50u16, 2u8, 1usize))
         } else if scan == SCAN_LEFT.load(Ordering::Relaxed) {
-            Some((VK_LEFT, 0x4Bu16, 4u8))
+            Some((VK_LEFT, 0x4Bu16, 4u8, 2usize))
         } else if scan == SCAN_RIGHT.load(Ordering::Relaxed) {
-            Some((VK_RIGHT, 0x4Du16, 8u8))
+            Some((VK_RIGHT, 0x4Du16, 8u8, 3usize))
         } else {
             None
         };
 
-        if let Some((arrow_vk, arrow_scan, bit)) = mapped {
+        if let Some((arrow_vk, arrow_scan, bit, idx)) = mapped {
             if is_up {
                 HELD_ARROWS.fetch_and(!bit, Ordering::Relaxed);
                 return HookAction::SendArrow {
@@ -666,8 +738,9 @@ fn decide_hook_action(vk: u32, scan: u32, is_extended: bool, is_up: bool) -> Hoo
                 };
             }
             let prev = HELD_ARROWS.fetch_or(bit, Ordering::Relaxed);
-            let is_repeat = (prev & bit) != 0;
-            if !is_repeat || prev.count_ones() <= 1 {
+            let last_ms = LAST_ARROW_TICK[idx].swap(tick_ms, Ordering::Relaxed);
+            let is_recent_repeat = (prev & bit) != 0 && tick_ms.wrapping_sub(last_ms) < 250;
+            if !is_recent_repeat || prev.count_ones() <= 1 {
                 return HookAction::SendArrow {
                     vk: arrow_vk,
                     scan: arrow_scan,
@@ -718,11 +791,32 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         return 1;
                     } else if !is_extended && is_valid_numpad_non_extended(kb.scanCode) {
                         let mut cfg = get_config_copy();
+                        let new_sc = kb.scanCode;
+                        let old_sc = match target {
+                            RebindTarget::Up => cfg.scan_up,
+                            RebindTarget::Down => cfg.scan_down,
+                            RebindTarget::Left => cfg.scan_left,
+                            RebindTarget::Right => cfg.scan_right,
+                            _ => 0,
+                        };
+                        // Swap if another direction already uses this scan code
+                        if target != RebindTarget::Up && cfg.scan_up == new_sc {
+                            cfg.scan_up = old_sc;
+                        }
+                        if target != RebindTarget::Down && cfg.scan_down == new_sc {
+                            cfg.scan_down = old_sc;
+                        }
+                        if target != RebindTarget::Left && cfg.scan_left == new_sc {
+                            cfg.scan_left = old_sc;
+                        }
+                        if target != RebindTarget::Right && cfg.scan_right == new_sc {
+                            cfg.scan_right = old_sc;
+                        }
                         match target {
-                            RebindTarget::Up => cfg.scan_up = kb.scanCode,
-                            RebindTarget::Down => cfg.scan_down = kb.scanCode,
-                            RebindTarget::Left => cfg.scan_left = kb.scanCode,
-                            RebindTarget::Right => cfg.scan_right = kb.scanCode,
+                            RebindTarget::Up => cfg.scan_up = new_sc,
+                            RebindTarget::Down => cfg.scan_down = new_sc,
+                            RebindTarget::Left => cfg.scan_left = new_sc,
+                            RebindTarget::Right => cfg.scan_right = new_sc,
                             _ => {}
                         }
                         save_config(cfg);
@@ -742,7 +836,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 } else {
                     let is_extended = (kb.flags & LLKHF_EXTENDED) != 0;
-                    match decide_hook_action(kb.vkCode, kb.scanCode, is_extended, is_up) {
+                    match decide_hook_action(kb.vkCode, kb.scanCode, is_extended, is_up, kb.time) {
                         HookAction::Pass => {}
                         HookAction::Suppress => return 1,
                         HookAction::SendArrow { vk, scan, is_up } => {
@@ -804,25 +898,72 @@ unsafe extern "system" fn wnd_proc(
                 if let Some((silent_if_ok, release_opt, status_msg)) = g.take() {
                     let t = tr(resolve_lang(&get_config_copy().language));
                     set_update_status(status_msg.clone());
-                    if let Some((ver, url)) = release_opt {
+                    if let Some(info) = release_opt {
                         let text = wide(&format!(
                             "{} ({} / v{})",
                             t.update_prompt_body,
-                            ver,
+                            info.version,
                             env!("CARGO_PKG_VERSION")
                         ));
                         let title = wide(t.update_prompt_title);
                         if MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
                             == IDYES
                         {
-                            let op = wide("open");
-                            let u = wide(&url);
-                            ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
+                            start_auto_update(info);
                         }
                     } else if !silent_if_ok {
                         let text = wide(&status_msg);
                         let title = wide(t.update_prompt_title);
                         MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            }
+            0
+        }
+        WM_UPDATE_PROGRESS => {
+            let t = tr(resolve_lang(&get_config_copy().language));
+            set_update_status(format!("{} {}%", t.updating_dl, wparam));
+            0
+        }
+        WM_UPDATE_DOWNLOAD_DONE => {
+            if let Ok(mut g) = PENDING_DL_RESULT.lock() {
+                if let Some((outcome, fallback_html_url)) = g.take() {
+                    let t = tr(resolve_lang(&get_config_copy().language));
+                    match outcome {
+                        Ok(temp_exe_path) => {
+                            let install_dir = std::env::current_exe()
+                                .ok()
+                                .and_then(|p| p.parent().map(|d| d.display().to_string()))
+                                .unwrap_or_default();
+                            let op = wide("runas");
+                            let file = wide(&temp_exe_path);
+                            let params = wide(&format!("/update \"{}\"", install_dir));
+                            let launched = ShellExecuteW(
+                                null_mut(),
+                                op.as_ptr(),
+                                file.as_ptr(),
+                                params.as_ptr(),
+                                null(),
+                                1,
+                            ) as isize;
+                            if launched > 32 {
+                                PostQuitMessage(0);
+                            } else {
+                                set_update_status(t.update_dl_err.to_string());
+                            }
+                        }
+                        Err(err) => {
+                            set_update_status(err.clone());
+                            let text = wide(&format!("{}\n\n({})", t.update_dl_err, err));
+                            let title = wide(t.update_prompt_title);
+                            if MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONERROR)
+                                == IDYES
+                            {
+                                let op = wide("open");
+                                let u = wide(&fallback_html_url);
+                                ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
+                            }
+                        }
                     }
                 }
             }
@@ -906,6 +1047,7 @@ fn main() {
 
         enable_dark_context_menu();
         STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
+        DRIVER_CACHED.store(query_driver_mode(), Ordering::Relaxed);
 
         let cfg = AppConfig::load();
         let is_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
@@ -963,12 +1105,18 @@ fn main() {
                 on_toggle_enabled: toggle_enabled_fn,
                 get_config: get_config_copy,
                 on_update_config: |c| {
+                    let nl = c.auto_numlock_off;
                     save_config(c);
-                    unsafe { update_tray(NIM_MODIFY); }
+                    if nl && ENABLED.load(Ordering::Relaxed) {
+                        ensure_numlock_off();
+                    }
+                    update_tray(NIM_MODIFY);
                     refresh_panel();
                 },
                 is_startup: is_startup_enabled,
                 on_toggle_startup: toggle_startup,
+                is_driver_mode: is_driver_mode_enabled,
+                on_toggle_driver_mode: toggle_driver_mode,
                 on_check_update: || trigger_update_check(false),
                 on_rebind_changed: |target| {
                     REBINDING.store(target != RebindTarget::None, Ordering::Relaxed);
@@ -976,24 +1124,18 @@ fn main() {
                 on_open_website: || {
                     let op = wide("open");
                     let u = wide("https://huyvu2512.io.vn/");
-                    unsafe {
-                        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
-                    }
+                    ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
                 },
                 on_open_app_site: || {
                     let op = wide("open");
                     let u = wide("https://numpad.huyvu2512.io.vn/");
-                    unsafe {
-                        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
-                    }
+                    ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
                 },
                 on_open_github: || {
                     let repo = get_config_copy().github_repo;
                     let op = wide("open");
                     let u = wide(&format!("https://github.com/{repo}"));
-                    unsafe {
-                        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
-                    }
+                    ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
                 },
                 on_open_report: || {
                     report::show_report_dialog(get_config_copy());
@@ -1055,27 +1197,31 @@ mod tests {
     fn test_multi_key_diagonal_and_wasd_zero_drop() {
         ENABLED.store(true, Ordering::Relaxed);
         HELD_ARROWS.store(0, Ordering::Relaxed);
+        for slot in &LAST_ARROW_TICK {
+            slot.store(0, Ordering::Relaxed);
+        }
         sync_hook_atomics(&AppConfig::default());
 
-        // Hold Numpad 8 (Up) + Numpad 6 (Right) simultaneously
+        // Hold Numpad 5 (Down) + Numpad 6 (Right) simultaneously
         assert_eq!(
-            decide_hook_action(0x68, 0x48, false, false),
-            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
+            decide_hook_action(0x0C, 0x4C, false, false, 1000),
+            HookAction::SendArrow { vk: VK_DOWN, scan: 0x50, is_up: false }
         );
         assert_eq!(
-            decide_hook_action(0x66, 0x4D, false, false),
+            decide_hook_action(0x27, 0x4D, false, false, 1010),
             HookAction::SendArrow { vk: VK_RIGHT, scan: 0x4D, is_up: false }
         );
 
-        // Auto-repeat while holding 2 movement keys must be suppressed (no SendInput flood)
-        assert_eq!(decide_hook_action(0x66, 0x4D, false, false), HookAction::Suppress);
-        assert_eq!(decide_hook_action(0x68, 0x48, false, false), HookAction::Suppress);
+        // Rapid auto-repeat (< 250ms) while holding 2 movement keys is suppressed (no SendInput flood)
+        assert_eq!(decide_hook_action(0x27, 0x4D, false, false, 1043), HookAction::Suppress);
+        assert_eq!(decide_hook_action(0x0C, 0x4C, false, false, 1043), HookAction::Suppress);
 
-        // Press S, W, D, A, E, Q, C, Shift while holding 2+ movement keys -> ALL must Pass immediately
+        // Press Z, D, S, W, A, E, Q, C, Shift while holding 5+6 -> ALL must Pass immediately
         let game_keys: &[(u32, u32)] = &[
+            (0x5A, 0x2C), // Z
+            (0x44, 0x20), // D
             (0x53, 0x1F), // S
             (0x57, 0x11), // W
-            (0x44, 0x20), // D
             (0x41, 0x1E), // A
             (0x45, 0x12), // E
             (0x51, 0x10), // Q
@@ -1083,40 +1229,38 @@ mod tests {
             (0xA0, 0x2A), // LShift
         ];
         for &(vk, sc) in game_keys {
-            assert_eq!(decide_hook_action(vk, sc, false, false), HookAction::Pass);
-            assert_eq!(decide_hook_action(vk, sc, false, true), HookAction::Pass);
+            assert_eq!(decide_hook_action(vk, sc, false, false, 1050), HookAction::Pass);
+            assert_eq!(decide_hook_action(vk, sc, false, true, 1060), HookAction::Pass);
         }
+
+        // Missed KEYUP recovery: fresh press > 250ms later is never dropped
+        assert_eq!(
+            decide_hook_action(0x0C, 0x4C, false, false, 2000),
+            HookAction::SendArrow { vk: VK_DOWN, scan: 0x50, is_up: false }
+        );
 
         // Release both movement keys -> exact KEYUP sent and HELD_ARROWS cleared
         assert_eq!(
-            decide_hook_action(0x66, 0x4D, false, true),
+            decide_hook_action(0x27, 0x4D, false, true, 2050),
             HookAction::SendArrow { vk: VK_RIGHT, scan: 0x4D, is_up: true }
         );
         assert_eq!(
-            decide_hook_action(0x68, 0x48, false, true),
-            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: true }
+            decide_hook_action(0x0C, 0x4C, false, true, 2060),
+            HookAction::SendArrow { vk: VK_DOWN, scan: 0x50, is_up: true }
         );
         assert_eq!(HELD_ARROWS.load(Ordering::Relaxed), 0);
 
-        // Single-key hold repeat still works (e.g. scrolling in browser/Notepad)
+        // Scancode Map binary hex generation check (matches enable_numpad_arrows.reg for 8-5-4-6)
         assert_eq!(
-            decide_hook_action(0x68, 0x48, false, false),
-            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
-        );
-        assert_eq!(
-            decide_hook_action(0x68, 0x48, false, false),
-            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: false }
-        );
-        assert_eq!(
-            decide_hook_action(0x68, 0x48, false, true),
-            HookAction::SendArrow { vk: VK_UP, scan: 0x48, is_up: true }
+            build_scancode_map_hex(0x48, 0x4C, 0x4B, 0x4D),
+            "00000000000000000500000048e0480050e04c004be04b004de04d0000000000"
         );
 
         // Latency benchmark: 100,000 events must finish in well under 50ms
         let start = Instant::now();
         for i in 0..100_000u32 {
             let (vk, sc) = game_keys[(i as usize) % game_keys.len()];
-            assert_eq!(decide_hook_action(vk, sc, false, (i & 1) != 0), HookAction::Pass);
+            assert_eq!(decide_hook_action(vk, sc, false, (i & 1) != 0, 3000 + i), HookAction::Pass);
         }
         let elapsed = start.elapsed();
         assert!(elapsed.as_millis() < 50, "Hook path too slow: {:?}", elapsed);

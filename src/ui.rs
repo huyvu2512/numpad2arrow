@@ -136,6 +136,7 @@ enum HitTarget {
     ToggleAutoNumlock,
     ToggleStartup,
     ToggleShowOnStart,
+    ToggleDriverMode,
     CycleLanguage,
     ToggleAutoUpdate,
     CheckUpdateNow,
@@ -153,6 +154,8 @@ pub struct PanelCallbacks {
     pub on_update_config: fn(AppConfig),
     pub is_startup: fn() -> bool,
     pub on_toggle_startup: fn(),
+    pub is_driver_mode: fn() -> bool,
+    pub on_toggle_driver_mode: fn(),
     pub on_check_update: fn(),
     pub on_rebind_changed: fn(RebindTarget),
     pub on_open_website: fn(),
@@ -173,10 +176,35 @@ static mut BACK_DC: HDC = null_mut();
 static mut BACK_BMP: windows_sys::Win32::Graphics::Gdi::HBITMAP = null_mut();
 static mut BACK_W: i32 = 0;
 static mut BACK_H: i32 = 0;
-static mut ANIM_POS: [f32; 6] = [0.0; 6];
-static mut ANIM_TARGET: [f32; 6] = [0.0; 6];
+static mut ANIM_POS: [f32; 7] = [0.0; 7];
+static mut ANIM_TARGET: [f32; 7] = [0.0; 7];
 static mut ANIM_INIT: bool = false;
 static mut LANG_BTN_RECT: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+
+#[inline]
+unsafe fn gdip() -> Option<&'static GdipApi> {
+    (*(&raw const GDIP)).as_ref()
+}
+
+#[inline]
+unsafe fn callbacks() -> Option<&'static PanelCallbacks> {
+    (*(&raw const CALLBACKS)).as_ref()
+}
+
+#[inline]
+unsafe fn hits() -> &'static [(RECT, HitTarget)] {
+    (*(&raw const HITS)).as_slice()
+}
+
+#[inline]
+unsafe fn hits_mut() -> &'static mut Vec<(RECT, HitTarget)> {
+    &mut *(&raw mut HITS)
+}
+
+#[inline]
+unsafe fn update_status() -> Option<&'static str> {
+    (*(&raw const UPDATE_STATUS)).as_deref()
+}
 
 fn colorref_to_argb(c: COLORREF) -> u32 {
     0xFF00_0000 | ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
@@ -264,6 +292,7 @@ pub fn show_panel() {
 pub fn refresh_panel() {
     unsafe {
         if !PANEL_HWND.is_null() {
+            SetTimer(PANEL_HWND, 1, 16, None);
             InvalidateRect(PANEL_HWND, null(), 0);
         }
     }
@@ -283,7 +312,7 @@ pub fn current_rebind() -> RebindTarget {
 pub fn clear_rebind() {
     unsafe {
         REBIND_TARGET = RebindTarget::None;
-        if let Some(cb) = CALLBACKS.as_ref() {
+        if let Some(cb) = callbacks() {
             (cb.on_rebind_changed)(RebindTarget::None);
         }
         refresh_panel();
@@ -312,7 +341,7 @@ unsafe fn make_font(pt_px: i32, bold: bool) -> HFONT {
 
 unsafe fn fill_round_rect(_hdc: HDC, r: RECT, radius: i32, fill: COLORREF, border: Option<COLORREF>) {
     let gp = PAINT_GP;
-    let Some(g) = GDIP.as_ref() else { return; };
+    let Some(g) = gdip() else { return; };
     if gp == 0 {
         return;
     }
@@ -372,7 +401,7 @@ pub unsafe fn render_menu_icon(kind: u8) -> windows_sys::Win32::Graphics::Gdi::H
     if hbmp.is_null() || bits.is_null() {
         return null_mut();
     }
-    let Some(g) = GDIP.as_ref() else {
+    let Some(g) = gdip() else {
         return hbmp;
     };
 
@@ -447,7 +476,7 @@ unsafe fn draw_switch(hdc: HDC, x: i32, y: i32, sc: f32, pos: f32) -> RECT {
     let travel = (sw as f32) - pad * 2.0 - d;
     let kx = (rc.left as f32) + pad + travel * pos;
     let ky = (rc.top as f32) + pad;
-    if let Some(g) = GDIP.as_ref() {
+    if let Some(g) = gdip() {
         if PAINT_GP != 0 {
             let kr = lerp_u8(159, 24, pos);
             let kg = lerp_u8(159, 24, pos);
@@ -463,7 +492,7 @@ unsafe fn draw_switch(hdc: HDC, x: i32, y: i32, sc: f32, pos: f32) -> RECT {
 }
 
 unsafe fn draw_chevron_down(rc: RECT, sc: f32) {
-    if let Some(g) = GDIP.as_ref() {
+    if let Some(g) = gdip() {
         if PAINT_GP != 0 {
             let mut pen: usize = 0;
             (g.create_pen1)(0xFFA1_A1AA, 1.5 * sc, 2, &mut pen);
@@ -519,8 +548,8 @@ unsafe fn paint_panel(hwnd: HWND) {
     let btn_hover = rgb(54, 54, 62);
     let accent = rgb(63, 63, 70);
 
-    if let Some(g) = GDIP.as_ref() {
-        (g.create_from_hdc)(hdc, &mut PAINT_GP);
+    if let Some(g) = gdip() {
+        (g.create_from_hdc)(hdc, &raw mut PAINT_GP);
         if PAINT_GP != 0 {
             (g.set_smoothing)(PAINT_GP, 4);
             (g.graphics_clear)(PAINT_GP, 0xFF18_181B);
@@ -539,10 +568,10 @@ unsafe fn paint_panel(hwnd: HWND) {
         texts.push((r, t.to_string(), f, c, center));
     };
 
-    HITS.clear();
-    let Some(cb) = CALLBACKS.as_ref() else {
+    hits_mut().clear();
+    let Some(cb) = callbacks() else {
         if PAINT_GP != 0 {
-            if let Some(g) = GDIP.as_ref() {
+            if let Some(g) = gdip() {
                 (g.delete_graphics)(PAINT_GP);
             }
             PAINT_GP = 0;
@@ -553,6 +582,7 @@ unsafe fn paint_panel(hwnd: HWND) {
     let enabled = (cb.is_enabled)();
     let cfg = (cb.get_config)();
     let startup = (cb.is_startup)();
+    let driver_mode = (cb.is_driver_mode)();
     let lang = resolve_lang(&cfg.language);
     let t = tr(lang);
 
@@ -563,7 +593,15 @@ unsafe fn paint_panel(hwnd: HWND) {
         if startup { 1.0 } else { 0.0 },
         if cfg.show_panel_on_start { 1.0 } else { 0.0 },
         if cfg.auto_check_update { 1.0 } else { 0.0 },
+        if driver_mode { 1.0 } else { 0.0 },
     ];
+    let btn_fill = |target: HitTarget| -> COLORREF {
+        if HOVER_TARGET == Some(target) {
+            btn_hover
+        } else {
+            btn_bg
+        }
+    };
     ANIM_TARGET = targets;
     if !ANIM_INIT {
         ANIM_POS = targets;
@@ -593,7 +631,7 @@ unsafe fn paint_panel(hwnd: HWND) {
     );
 
     let sw_rc = draw_switch(hdc, cw - pad - s(40), s(28), sc, ANIM_POS[0]);
-    HITS.push((sw_rc, HitTarget::MasterSwitch));
+    hits_mut().push((sw_rc, HitTarget::MasterSwitch));
 
     // Tabs (3 clean monochrome tabs)
     let tab_y = s(76);
@@ -643,9 +681,9 @@ unsafe fn paint_panel(hwnd: HWND) {
         if ACTIVE_TAB == Tab::About { white } else { text_sec },
         true,
     );
-    HITS.push((tab1_rc, HitTarget::TabKeys));
-    HITS.push((tab2_rc, HitTarget::TabSettings));
-    HITS.push((tab3_rc, HitTarget::TabAbout));
+    hits_mut().push((tab1_rc, HitTarget::TabKeys));
+    hits_mut().push((tab2_rc, HitTarget::TabSettings));
+    hits_mut().push((tab3_rc, HitTarget::TabAbout));
 
     if ACTIVE_TAB == Tab::Keys {
         // Card 1: 4 key rows
@@ -683,7 +721,7 @@ unsafe fn paint_panel(hwnd: HWND) {
                 bottom: ry + s(32),
             };
             let is_rebinding = REBIND_TARGET == *rtarget;
-            let bcol = if is_rebinding { accent } else { btn_bg };
+            let bcol = if is_rebinding { accent } else { btn_fill(*htarget) };
             fill_round_rect(hdc, btn_rc, s(8), bcol, Some(border_card));
             let txt = if is_rebinding {
                 t.press_key
@@ -691,7 +729,7 @@ unsafe fn paint_panel(hwnd: HWND) {
                 numpad_scan_name(*scan)
             };
             queue_text(btn_rc, txt, f_sec, text_pri, true);
-            HITS.push((btn_rc, *htarget));
+            hits_mut().push((btn_rc, *htarget));
         }
 
         // Card 2: Presets & Hotkey
@@ -740,8 +778,8 @@ unsafe fn paint_panel(hwnd: HWND) {
         );
         queue_text(p1, "8 - 5 - 4 - 6", f_sec, if is_8546 { bg_main } else { text_pri }, true);
         queue_text(p2, "8 - 2 - 4 - 6", f_sec, if is_8246 { bg_main } else { text_pri }, true);
-        HITS.push((p1, HitTarget::Preset8546));
-        HITS.push((p2, HitTarget::Preset8246));
+        hits_mut().push((p1, HitTarget::Preset8546));
+        hits_mut().push((p2, HitTarget::Preset8246));
 
         queue_text(
             RECT { left: pad + s(16), top: s(452), right: cw - pad - s(160), bottom: s(484) },
@@ -756,12 +794,12 @@ unsafe fn paint_panel(hwnd: HWND) {
             hdc,
             hk_rc,
             s(8),
-            if hk_rebind { accent } else { btn_bg },
+            if hk_rebind { accent } else { btn_fill(HitTarget::BindHotkey) },
             Some(border_card),
         );
         let hk_txt = if hk_rebind { t.press_key.to_string() } else { vk_name(cfg.hotkey_vk) };
         queue_text(hk_rc, &hk_txt, f_sec, text_pri, true);
-        HITS.push((hk_rc, HitTarget::BindHotkey));
+        hits_mut().push((hk_rc, HitTarget::BindHotkey));
 
         let def_cfg = AppConfig::default();
         let keys_modified = cfg.scan_up != def_cfg.scan_up
@@ -786,11 +824,11 @@ unsafe fn paint_panel(hwnd: HWND) {
             true,
         );
         if keys_modified {
-            HITS.push((rst_btn, HitTarget::ResetDefaults));
+            hits_mut().push((rst_btn, HitTarget::ResetDefaults));
         }
     } else if ACTIVE_TAB == Tab::Settings {
-        // Tab Settings (clean General card only)
-        let c1 = RECT { left: pad, top: s(122), right: cw - pad, bottom: s(376) };
+        // Tab Settings (General card with Driver Mode toggle)
+        let c1 = RECT { left: pad, top: s(122), right: cw - pad, bottom: s(418) };
         fill_round_rect(hdc, c1, s(12), bg_card, Some(border_card));
         queue_text(
             RECT { left: pad + s(16), top: s(134), right: cw - pad - s(16), bottom: s(158) },
@@ -805,6 +843,7 @@ unsafe fn paint_panel(hwnd: HWND) {
             (t.auto_numlock, 2usize, HitTarget::ToggleAutoNumlock),
             (t.run_startup, 3usize, HitTarget::ToggleStartup),
             (t.show_on_start, 4usize, HitTarget::ToggleShowOnStart),
+            (t.driver_mode, 6usize, HitTarget::ToggleDriverMode),
         ];
 
         for (idx, (label, anim_idx, htarget)) in toggles.iter().enumerate() {
@@ -817,11 +856,11 @@ unsafe fn paint_panel(hwnd: HWND) {
                 false,
             );
             let s_rc = draw_switch(hdc, cw - pad - s(56), ry + s(3), sc, ANIM_POS[*anim_idx]);
-            HITS.push((s_rc, *htarget));
+            hits_mut().push((s_rc, *htarget));
         }
 
         // Language dropdown row
-        let lang_y = s(332);
+        let lang_y = s(372);
         queue_text(
             RECT { left: pad + s(16), top: lang_y, right: cw - pad - s(200), bottom: lang_y + s(32) },
             t.language_lbl,
@@ -831,7 +870,7 @@ unsafe fn paint_panel(hwnd: HWND) {
         );
         let lang_rc = RECT { left: cw - pad - s(188), top: lang_y, right: cw - pad - s(16), bottom: lang_y + s(32) };
         LANG_BTN_RECT = lang_rc;
-        fill_round_rect(hdc, lang_rc, s(8), btn_bg, Some(border_card));
+        fill_round_rect(hdc, lang_rc, s(8), btn_fill(HitTarget::CycleLanguage), Some(border_card));
         draw_chevron_down(lang_rc, sc);
         queue_text(
             RECT { left: lang_rc.left + s(12), top: lang_rc.top, right: lang_rc.right - s(26), bottom: lang_rc.bottom },
@@ -840,7 +879,7 @@ unsafe fn paint_panel(hwnd: HWND) {
             text_pri,
             false,
         );
-        HITS.push((lang_rc, HitTarget::CycleLanguage));
+        hits_mut().push((lang_rc, HitTarget::CycleLanguage));
     } else {
         // Tab About: Card 1 (Author, App Site, Report, GitHub) + Card 2 (Updates)
         let c1 = RECT { left: pad, top: s(122), right: cw - pad, bottom: s(370) };
@@ -877,9 +916,9 @@ unsafe fn paint_panel(hwnd: HWND) {
                 false,
             );
             let b_rc = RECT { left: cw - pad - s(112), top: ry + s(3), right: cw - pad - s(16), bottom: ry + s(33) };
-            fill_round_rect(hdc, b_rc, s(8), btn_bg, Some(border_card));
+            fill_round_rect(hdc, b_rc, s(8), btn_fill(*htarget), Some(border_card));
             queue_text(b_rc, btn_lbl, f_sec, text_pri, true);
-            HITS.push((b_rc, *htarget));
+            hits_mut().push((b_rc, *htarget));
         }
 
         // Card 2: Updates
@@ -895,7 +934,7 @@ unsafe fn paint_panel(hwnd: HWND) {
         );
 
         let default_ver = format!("{}: v{}", t.current_ver, env!("CARGO_PKG_VERSION"));
-        let status_txt = UPDATE_STATUS.as_deref().unwrap_or(&default_ver);
+        let status_txt = update_status().unwrap_or(&default_ver);
         queue_text(
             RECT { left: pad + s(16), top: s(420), right: cw - pad - s(16), bottom: s(438) },
             status_txt,
@@ -912,16 +951,16 @@ unsafe fn paint_panel(hwnd: HWND) {
             false,
         );
         let au_rc = draw_switch(hdc, cw - pad - s(222), s(453), sc, ANIM_POS[5]);
-        HITS.push((au_rc, HitTarget::ToggleAutoUpdate));
+        hits_mut().push((au_rc, HitTarget::ToggleAutoUpdate));
 
         let upd_btn = RECT { left: cw - pad - s(166), top: s(448), right: cw - pad - s(16), bottom: s(480) };
-        fill_round_rect(hdc, upd_btn, s(8), btn_bg, Some(border_card));
+        fill_round_rect(hdc, upd_btn, s(8), btn_fill(HitTarget::CheckUpdateNow), Some(border_card));
         queue_text(upd_btn, t.check_now, f_sec, text_pri, true);
-        HITS.push((upd_btn, HitTarget::CheckUpdateNow));
+        hits_mut().push((upd_btn, HitTarget::CheckUpdateNow));
     }
 
     if PAINT_GP != 0 {
-        if let Some(g) = GDIP.as_ref() {
+        if let Some(g) = gdip() {
             (g.delete_graphics)(PAINT_GP);
         }
         PAINT_GP = 0;
@@ -1000,7 +1039,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_TIMER => {
             if wparam == 1 {
                 let mut moving = false;
-                for i in 0..6 {
+                for i in 0..7 {
                     let diff = ANIM_TARGET[i] - ANIM_POS[i];
                     if diff.abs() > 0.02 {
                         ANIM_POS[i] += diff * 0.24;
@@ -1020,11 +1059,28 @@ unsafe extern "system" fn panel_wnd_proc(
             paint_panel(hwnd);
             0
         }
-        WM_MOUSEMOVE => 0,
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: (lparam & 0xFFFF) as i16 as i32,
+                y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut next_hover = None;
+            for (rc, target) in hits().iter() {
+                if pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom {
+                    next_hover = Some(*target);
+                    break;
+                }
+            }
+            if next_hover != HOVER_TARGET {
+                HOVER_TARGET = next_hover;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 && REBIND_TARGET != RebindTarget::None {
                 REBIND_TARGET = RebindTarget::None;
-                if let Some(cb) = CALLBACKS.as_ref() {
+                if let Some(cb) = callbacks() {
                     (cb.on_rebind_changed)(RebindTarget::None);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -1034,7 +1090,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_RBUTTONDOWN => {
             if REBIND_TARGET != RebindTarget::None {
                 REBIND_TARGET = RebindTarget::None;
-                if let Some(cb) = CALLBACKS.as_ref() {
+                if let Some(cb) = callbacks() {
                     (cb.on_rebind_changed)(RebindTarget::None);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -1044,7 +1100,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONDOWN => {
             if REBIND_TARGET != RebindTarget::None {
                 REBIND_TARGET = RebindTarget::None;
-                if let Some(cb) = CALLBACKS.as_ref() {
+                if let Some(cb) = callbacks() {
                     (cb.on_rebind_changed)(RebindTarget::None);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -1055,13 +1111,13 @@ unsafe extern "system" fn panel_wnd_proc(
                 y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
             };
             let mut clicked = None;
-            for (rc, target) in HITS.iter() {
+            for (rc, target) in hits().iter() {
                 if pt.x >= rc.left && pt.x <= rc.right && pt.y >= rc.top && pt.y <= rc.bottom {
                     clicked = Some(*target);
                     break;
                 }
             }
-            if let (Some(target), Some(cb)) = (clicked, CALLBACKS.as_ref()) {
+            if let (Some(target), Some(cb)) = (clicked, callbacks()) {
                 match target {
                     HitTarget::MasterSwitch => {
                         (cb.on_toggle_enabled)();
@@ -1140,6 +1196,10 @@ unsafe extern "system" fn panel_wnd_proc(
                         (cb.on_update_config)(cfg);
                         SetTimer(hwnd, 1, 16, None);
                     }
+                    HitTarget::ToggleDriverMode => {
+                        (cb.on_toggle_driver_mode)();
+                        SetTimer(hwnd, 1, 16, None);
+                    }
                     HitTarget::CycleLanguage => {
                         let mut cfg = (cb.get_config)();
                         if let Some(chosen) = show_language_menu(hwnd, &cfg.language) {
@@ -1180,7 +1240,7 @@ unsafe extern "system" fn panel_wnd_proc(
         }
         WM_CLOSE => {
             REBIND_TARGET = RebindTarget::None;
-            if let Some(cb) = CALLBACKS.as_ref() {
+            if let Some(cb) = callbacks() {
                 (cb.on_rebind_changed)(RebindTarget::None);
             }
             ShowWindow(hwnd, SW_HIDE);

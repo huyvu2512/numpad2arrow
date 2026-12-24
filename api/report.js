@@ -1,6 +1,38 @@
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const RATE_MAX_REQUESTS = 3;
+const ipHits = new Map();
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const prev = (ipHits.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (prev.length >= RATE_MAX_REQUESTS) {
+    ipHits.set(ip, prev);
+    return true;
+  }
+  prev.push(now);
+  ipHits.set(ip, prev);
+  if (ipHits.size > 500) {
+    for (const [k, list] of ipHits) {
+      if (!list.some((ts) => now - ts < RATE_WINDOW_MS)) ipHits.delete(k);
+    }
+  }
+  return false;
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({ error: "Method not allowed" });
+  }
+
+  const ua = String(req.headers["user-agent"] || "");
+  if (!ua.startsWith("NumpadArrow-Report/")) {
+    return res.status(403).json({ error: "Forbidden client" });
+  }
+
+  const fwd = String(req.headers["x-forwarded-for"] || "");
+  const ip = (fwd.split(",")[0] || req.socket?.remoteAddress || "unknown").trim();
+  if (isRateLimited(ip)) {
+    return res.status(429).json({ error: "Too many reports, please try again later." });
   }
 
   const token = process.env.GITHUB_TOKEN;

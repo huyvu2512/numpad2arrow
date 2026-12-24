@@ -1,5 +1,6 @@
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -7,8 +8,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
 };
 use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReceiveResponse,
-    WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -39,7 +41,7 @@ static mut ED_CONTACT: HWND = null_mut();
 static mut BR_BG: HBRUSH = null_mut();
 static mut BR_EDIT: HBRUSH = null_mut();
 static mut FONT_UI: HFONT = null_mut();
-static mut RPT_CFG: Option<AppConfig> = None;
+static RPT_CFG: Mutex<Option<AppConfig>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -120,7 +122,7 @@ fn post_webhook(url: &str, title: &str, body: &str) -> bool {
         }
         let hdr = wide("Content-Type: application/json\r\n");
         let bytes = payload.as_bytes();
-        let ok = WinHttpSendRequest(
+        let mut ok = WinHttpSendRequest(
             hr,
             hdr.as_ptr(),
             u32::MAX,
@@ -130,6 +132,19 @@ fn post_webhook(url: &str, title: &str, body: &str) -> bool {
             0,
         ) != 0
             && WinHttpReceiveResponse(hr, null_mut()) != 0;
+        if ok {
+            let mut status: u32 = 0;
+            let mut status_len: u32 = size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                hr,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut status as *mut _ as *mut _,
+                &mut status_len,
+                null_mut(),
+            );
+            ok = (200..300).contains(&status);
+        }
         WinHttpCloseHandle(hr);
         WinHttpCloseHandle(hc);
         WinHttpCloseHandle(hs);
@@ -138,8 +153,10 @@ fn post_webhook(url: &str, title: &str, body: &str) -> bool {
 }
 
 pub fn show_report_dialog(cfg: AppConfig) {
+    if let Ok(mut g) = RPT_CFG.lock() {
+        *g = Some(cfg.clone());
+    }
     unsafe {
-        RPT_CFG = Some(cfg.clone());
         if !RPT_HWND.is_null() {
             ShowWindow(RPT_HWND, SW_SHOW);
             SetForegroundWindow(RPT_HWND);
@@ -354,7 +371,7 @@ unsafe extern "system" fn report_wnd_proc(
             if id == ID_BTN_CLOSE {
                 DestroyWindow(hwnd);
             } else if id == ID_BTN_SEND {
-                let cfg = RPT_CFG.clone().unwrap_or_default();
+                let cfg = RPT_CFG.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
                 let t = tr(resolve_lang(&cfg.language));
                 let title = get_edit_text(ED_TITLE);
                 let body = get_edit_text(ED_BODY);
@@ -382,27 +399,36 @@ unsafe extern "system" fn report_wnd_proc(
                     env!("CARGO_PKG_VERSION")
                 );
 
-                if !cfg.report_webhook.is_empty() && post_webhook(&cfg.report_webhook, &final_title, &full_body) {
-                    let ok_msg = wide(t.dlg_sent_ok);
-                    let ok_title = wide("Numpad Arrow");
-                    windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                        hwnd,
-                        ok_msg.as_ptr(),
-                        ok_title.as_ptr(),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                } else {
-                    let url = format!(
-                        "https://github.com/{}/issues/new?title={}&body={}",
-                        cfg.github_repo,
-                        url_encode(&final_title),
-                        url_encode(&full_body)
-                    );
-                    let op = wide("open");
-                    let u = wide(&url);
-                    ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
-                }
                 DestroyWindow(hwnd);
+                std::thread::spawn(move || {
+                    let t = tr(resolve_lang(&cfg.language));
+                    if !cfg.report_webhook.is_empty()
+                        && post_webhook(&cfg.report_webhook, &final_title, &full_body)
+                    {
+                        let ok_msg = wide(t.dlg_sent_ok);
+                        let ok_title = wide("Numpad Arrow");
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                                null_mut(),
+                                ok_msg.as_ptr(),
+                                ok_title.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    } else {
+                        let url = format!(
+                            "https://github.com/{}/issues/new?title={}&body={}",
+                            cfg.github_repo,
+                            url_encode(&final_title),
+                            url_encode(&full_body)
+                        );
+                        let op = wide("open");
+                        let u = wide(&url);
+                        unsafe {
+                            ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), 1);
+                        }
+                    }
+                });
             }
             0
         }

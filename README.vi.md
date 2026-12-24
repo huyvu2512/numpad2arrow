@@ -10,7 +10,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-Win32%20API-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
-[![Version](https://img.shields.io/badge/Version-1.0.2-2ea44f)](https://github.com/huyvu2512/numpad2arrow/releases/tag/v1.0.2)
+[![Version](https://img.shields.io/badge/Version-1.0.3-2ea44f)](https://github.com/huyvu2512/numpad2arrow/releases/tag/v1.0.3)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
 [![Stars](https://img.shields.io/github/stars/huyvu2512/numpad2arrow?style=flat-square&label=Stars&color=FFCC00)](https://github.com/huyvu2512/numpad2arrow/stargazers)

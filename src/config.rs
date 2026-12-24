@@ -173,12 +173,20 @@ pub fn is_valid_numpad_non_extended(scan: u32) -> bool {
 
 pub fn vk_name(vk: u32) -> String {
     match vk {
-        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x09 => "Tab".to_string(),
         0x13 => "Pause".to_string(),
+        0x14 => "CapsLock".to_string(),
+        0x20 => "Space".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
         0x2D => "Insert".to_string(),
         0x2E => "Delete".to_string(),
-        0x24 => "Home".to_string(),
-        0x23 => "End".to_string(),
+        0x91 => "ScrollLock".to_string(),
         0xC0 => "~".to_string(),
         _ => format!("Key 0x{:02X}", vk),
     }
