@@ -63,6 +63,7 @@ const WM_SEND_KEY: u32 = WM_APP + 6;
 const WM_UPDATE_PROGRESS: u32 = WM_APP + 7;
 const WM_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 8;
 const WM_REINSTALL_HOOK: u32 = WM_APP + 9;
+const WM_DRIVER_KEYS_UPDATED: u32 = WM_APP + 10;
 
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -98,6 +99,12 @@ static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x78);
 static LOCK_OTHER_NUMPAD: AtomicBool = AtomicBool::new(true);
 static HELD_ARROWS: AtomicU8 = AtomicU8::new(0);
 static LAST_ARROW_TICK: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static BOOT_DRIVER_MAP: [AtomicU32; 4] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -178,6 +185,11 @@ fn save_config(cfg: AppConfig) {
             .unwrap_or(false);
         if ok {
             DRIVER_PENDING_REBOOT.store(true, Ordering::Relaxed);
+            unsafe {
+                if !MAIN_HWND.is_null() {
+                    PostMessageW(MAIN_HWND, WM_DRIVER_KEYS_UPDATED, 0, 0);
+                }
+            }
         }
     }
 }
@@ -483,8 +495,43 @@ fn toggle_startup() {
     STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
 }
 
-fn query_driver_mode() -> bool {
-    Command::new("reg.exe")
+fn parse_scancode_map_hex(hex: &str) -> [u32; 4] {
+    let mut map = [0u32; 4];
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() < 32 {
+        return map;
+    }
+    let bytes: Vec<u8> = (0..clean.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok())
+        .collect();
+    if bytes.len() < 16 {
+        return map;
+    }
+    let mut off = 12usize;
+    while off + 4 <= bytes.len() {
+        let tgt_sc = bytes[off];
+        let tgt_ext = bytes[off + 1];
+        let src_sc = bytes[off + 2] as u32;
+        let src_ext = bytes[off + 3];
+        if tgt_sc == 0 && tgt_ext == 0 && src_sc == 0 && src_ext == 0 {
+            break;
+        }
+        if tgt_ext == 0xE0 && src_ext == 0x00 && is_valid_numpad_non_extended(src_sc) {
+            match tgt_sc {
+                0x48 => map[0] = src_sc,
+                0x50 => map[1] = src_sc,
+                0x4B => map[2] = src_sc,
+                0x4D => map[3] = src_sc,
+                _ => {}
+            }
+        }
+        off += 4;
+    }
+    map
+}
+
+fn query_scancode_map_hex() -> Option<String> {
+    let out = Command::new("reg.exe")
         .args([
             "query",
             r"HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layout",
@@ -493,8 +540,39 @@ fn query_driver_mode() -> bool {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(idx) = line.find("REG_BINARY") {
+            let hex = line[idx + "REG_BINARY".len()..].trim();
+            if !hex.is_empty() {
+                return Some(hex.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn query_driver_mode() -> bool {
+    query_scancode_map_hex().is_some()
+}
+
+fn load_boot_driver_map() -> bool {
+    if let Some(hex) = query_scancode_map_hex() {
+        let parsed = parse_scancode_map_hex(&hex);
+        for i in 0..4 {
+            BOOT_DRIVER_MAP[i].store(parsed[i], Ordering::Relaxed);
+        }
+        true
+    } else {
+        for slot in &BOOT_DRIVER_MAP {
+            slot.store(0, Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 fn is_driver_mode_enabled() -> bool {
@@ -848,39 +926,61 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         save_config(cfg);
                         PostMessageW(MAIN_HWND, WM_REBIND_DONE, 0, 0);
                         return 1;
-                    } else if !is_extended && is_valid_numpad_non_extended(kb.scanCode) {
-                        let mut cfg = get_config_copy();
-                        let new_sc = kb.scanCode;
-                        let old_sc = match target {
-                            RebindTarget::Up => cfg.scan_up,
-                            RebindTarget::Down => cfg.scan_down,
-                            RebindTarget::Left => cfg.scan_left,
-                            RebindTarget::Right => cfg.scan_right,
-                            _ => 0,
+                    } else {
+                        let resolved_scan = if !is_extended && is_valid_numpad_non_extended(kb.scanCode) {
+                            Some(kb.scanCode)
+                        } else if is_extended {
+                            let slot = match kb.scanCode {
+                                0x48 => Some(0usize),
+                                0x50 => Some(1usize),
+                                0x4B => Some(2usize),
+                                0x4D => Some(3usize),
+                                _ => None,
+                            };
+                            slot.and_then(|i| {
+                                let orig = BOOT_DRIVER_MAP[i].load(Ordering::Relaxed);
+                                if orig != 0 && is_valid_numpad_non_extended(orig) {
+                                    Some(orig)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
                         };
-                        // Swap if another direction already uses this scan code
-                        if target != RebindTarget::Up && cfg.scan_up == new_sc {
-                            cfg.scan_up = old_sc;
+                        if let Some(new_sc) = resolved_scan {
+                            let mut cfg = get_config_copy();
+                            let old_sc = match target {
+                                RebindTarget::Up => cfg.scan_up,
+                                RebindTarget::Down => cfg.scan_down,
+                                RebindTarget::Left => cfg.scan_left,
+                                RebindTarget::Right => cfg.scan_right,
+                                _ => 0,
+                            };
+                            // Swap if another direction already uses this scan code
+                            if target != RebindTarget::Up && cfg.scan_up == new_sc {
+                                cfg.scan_up = old_sc;
+                            }
+                            if target != RebindTarget::Down && cfg.scan_down == new_sc {
+                                cfg.scan_down = old_sc;
+                            }
+                            if target != RebindTarget::Left && cfg.scan_left == new_sc {
+                                cfg.scan_left = old_sc;
+                            }
+                            if target != RebindTarget::Right && cfg.scan_right == new_sc {
+                                cfg.scan_right = old_sc;
+                            }
+                            match target {
+                                RebindTarget::Up => cfg.scan_up = new_sc,
+                                RebindTarget::Down => cfg.scan_down = new_sc,
+                                RebindTarget::Left => cfg.scan_left = new_sc,
+                                RebindTarget::Right => cfg.scan_right = new_sc,
+                                _ => {}
+                            }
+                            save_config(cfg);
+                            PostMessageW(MAIN_HWND, WM_REBIND_DONE, 0, 0);
+                            return 1;
                         }
-                        if target != RebindTarget::Down && cfg.scan_down == new_sc {
-                            cfg.scan_down = old_sc;
-                        }
-                        if target != RebindTarget::Left && cfg.scan_left == new_sc {
-                            cfg.scan_left = old_sc;
-                        }
-                        if target != RebindTarget::Right && cfg.scan_right == new_sc {
-                            cfg.scan_right = old_sc;
-                        }
-                        match target {
-                            RebindTarget::Up => cfg.scan_up = new_sc,
-                            RebindTarget::Down => cfg.scan_down = new_sc,
-                            RebindTarget::Left => cfg.scan_left = new_sc,
-                            RebindTarget::Right => cfg.scan_right = new_sc,
-                            _ => {}
-                        }
-                        save_config(cfg);
-                        PostMessageW(MAIN_HWND, WM_REBIND_DONE, 0, 0);
-                        return 1;
                     }
                 }
 
@@ -937,6 +1037,20 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_REBIND_DONE => {
             clear_rebind();
+            0
+        }
+        WM_DRIVER_KEYS_UPDATED => {
+            if REBINDING.load(Ordering::Relaxed) {
+                clear_rebind();
+            }
+            refresh_panel();
+            let cfg = get_config_copy();
+            let t = tr(resolve_lang(&cfg.language));
+            let cap = wide("Numpad Arrow");
+            let msg = wide(t.driver_keys_msg);
+            if MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                restart_windows_now();
+            }
             0
         }
         WM_SHOW_PANEL => {
@@ -1128,7 +1242,7 @@ fn main() {
 
         enable_dark_context_menu();
         STARTUP_CACHED.store(query_startup_task(), Ordering::Relaxed);
-        DRIVER_CACHED.store(query_driver_mode(), Ordering::Relaxed);
+        DRIVER_CACHED.store(load_boot_driver_map(), Ordering::Relaxed);
 
         let cfg = AppConfig::load();
         let is_autostart = std::env::args().any(|a| a.eq_ignore_ascii_case("--autostart"));
@@ -1334,10 +1448,16 @@ mod tests {
         );
         assert_eq!(HELD_ARROWS.load(Ordering::Relaxed), 0);
 
-        // Scancode Map binary hex generation check (matches enable_numpad_arrows.reg for 8-5-4-6)
+        // Scancode Map binary hex generation & reverse-parse check (8-5-4-6 and 8-2-4-6)
+        let hex_8546 = build_scancode_map_hex(0x48, 0x4C, 0x4B, 0x4D);
         assert_eq!(
-            build_scancode_map_hex(0x48, 0x4C, 0x4B, 0x4D),
+            hex_8546,
             "00000000000000000500000048e0480050e04c004be04b004de04d0000000000"
+        );
+        assert_eq!(parse_scancode_map_hex(&hex_8546), [0x48, 0x4C, 0x4B, 0x4D]);
+        assert_eq!(
+            parse_scancode_map_hex("00000000000000000500000048E0480050E050004BE04B004DE04D0000000000"),
+            [0x48, 0x50, 0x4B, 0x4D]
         );
 
         // Latency benchmark: 100,000 events must finish in well under 50ms
