@@ -13,7 +13,7 @@ namespace Numpad2ArrowSetup
     {
         private const string AppName = "Numpad Arrow";
         private const string FolderName = "numpad2arrow";
-        private const string AppVersion = "1.0.5";
+        private const string AppVersion = "1.0.6";
         private const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\numpad2arrow";
         private static readonly string DefaultInstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), FolderName);
@@ -68,8 +68,10 @@ namespace Numpad2ArrowSetup
 
                 ExtractResourceTo("Numpad2Arrow.exe", exeDest);
                 ExtractResourceTo("logo.ico", icoDest);
-                ExtractResourceTo("enable_numpad_arrows.reg", Path.Combine(installDir, "enable_numpad_arrows.reg"));
-                ExtractResourceTo("restore_default.reg", Path.Combine(installDir, "restore_default.reg"));
+                TryDeleteFile(Path.Combine(installDir, "enable_numpad_arrows.reg"));
+                TryDeleteFile(Path.Combine(installDir, "restore_default.reg"));
+                CleanupOldTempUpdaters(selfPath);
+                TryRemoveLegacyScancodeMap();
 
                 if (!string.Equals(selfPath, uninstDest, StringComparison.OrdinalIgnoreCase))
                 {
@@ -297,6 +299,39 @@ namespace Numpad2ArrowSetup
         private static void TryDeleteDir(string path)
         {
             try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
+        }
+
+        internal static void CleanupOldTempUpdaters(string selfPath)
+        {
+            try
+            {
+                string tempDir = Path.GetTempPath();
+                foreach (var file in Directory.GetFiles(tempDir, "Numpad2Arrow-Update-*.exe"))
+                {
+                    if (!string.Equals(file, selfPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryDeleteFile(file);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        internal static bool TryRemoveLegacyScancodeMap()
+        {
+            try
+            {
+                using (var kbKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Keyboard Layout", true))
+                {
+                    if (kbKey != null && kbKey.GetValue("Scancode Map") != null)
+                    {
+                        kbKey.DeleteValue("Scancode Map", false);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         internal sealed class Texts
@@ -600,8 +635,9 @@ namespace Numpad2ArrowSetup
 
                     ExtractResource("Numpad2Arrow.exe", exeDest);
                     ExtractResource("logo.ico", icoDest);
-                    ExtractResource("enable_numpad_arrows.reg", Path.Combine(_installDir, "enable_numpad_arrows.reg"));
-                    ExtractResource("restore_default.reg", Path.Combine(_installDir, "restore_default.reg"));
+                    TryDeleteFile(Path.Combine(_installDir, "enable_numpad_arrows.reg"));
+                    TryDeleteFile(Path.Combine(_installDir, "restore_default.reg"));
+                    TryRemoveLegacyScancodeMap();
 
                     File.Copy(Process.GetCurrentProcess().MainModule.FileName, uninstDest, true);
 

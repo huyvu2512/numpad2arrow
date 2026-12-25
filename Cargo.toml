@@ -1,8 +1,8 @@
 [package]
 name = "numpad2arrow"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
-description = "Lightweight Windows System Tray utility to remap Numpad 8/5/4/6 to Arrow keys"
+description = "Lightweight Windows System Tray utility to remap Numpad 5/2/1/3 to Arrow keys"
 
 [[bin]]
 name = "Numpad2Arrow"

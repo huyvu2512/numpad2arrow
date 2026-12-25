@@ -4,16 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Numpad Arrow — Numpad to Arrow Keys for Windows</title>
-  <meta name="description" content="Ứng dụng Windows siêu nhẹ viết bằng Rust giúp chuyển cụm phím Numpad (8 / 5 / 4 / 6) thành phím mũi tên chuẩn, chạy gọn dưới System Tray." />
+  <meta name="description" content="Ứng dụng Windows siêu nhẹ viết bằng Rust giúp chuyển cụm phím Numpad (5 / 2 / 1 / 3) thành phím mũi tên chuẩn, chạy gọn dưới System Tray." />
   <link rel="canonical" href="https://numpad.huyvu2512.io.vn/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://numpad.huyvu2512.io.vn/" />
   <meta property="og:title" content="Numpad Arrow — Numpad to Arrow Keys for Windows" />
-  <meta property="og:description" content="Lightweight Rust utility for Windows that turns Numpad keys (8 / 5 / 4 / 6) into standard arrow keys." />
+  <meta property="og:description" content="Lightweight Rust utility for Windows that turns Numpad keys (5 / 2 / 1 / 3) into standard arrow keys." />
   <meta property="og:image" content="https://numpad.huyvu2512.io.vn/preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Numpad Arrow — Numpad to Arrow Keys for Windows" />
-  <meta name="twitter:description" content="Lightweight Rust utility for Windows that turns Numpad keys (8 / 5 / 4 / 6) into standard arrow keys." />
+  <meta name="twitter:description" content="Lightweight Rust utility for Windows that turns Numpad keys (5 / 2 / 1 / 3) into standard arrow keys." />
   <meta name="twitter:image" content="https://numpad.huyvu2512.io.vn/preview.png" />
   <link rel="icon" type="image/png" href="logo.png" />
   <link rel="stylesheet" href="styles.css" />
@@ -62,12 +62,12 @@
     <section class="hero">
       <h1 data-i18n-html="heroTitle">Dùng Numpad thay<br />phím mũi tên.</h1>
       <p class="hero-sub" data-i18n="heroSub">
-        Biến cụm phím 8 / 5 / 4 / 6 thành bốn phím lên, xuống, trái, phải trên Windows. Bật tắt nhanh bằng F9, tùy chỉnh phím dễ dàng.
+        Biến cụm phím 5 / 2 / 1 / 3 thành bốn phím lên, xuống, trái, phải trên Windows. Bật tắt nhanh bằng F9, tùy chỉnh phím dễ dàng.
       </p>
       <div class="cta-row">
         <a id="btn-download" class="btn btn-primary" href="https://github.com/huyvu2512/numpad2arrow/releases/latest/download/Numpad2Arrow.exe">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span id="dl-text">Tải bản cài đặt (v1.0.0)</span>
+          <span id="dl-text">Tải bản cài đặt (v1.0.6)</span>
         </a>
         <a class="btn btn-secondary" href="https://github.com/huyvu2512/numpad2arrow" target="_blank" rel="noopener">
           GitHub
@@ -83,12 +83,12 @@
         <div>
           <div class="pad-label" data-i18n="demoIn">Khi bấm Numpad</div>
           <div class="key-grid">
-            <div class="key">7</div>
-            <div class="key active" data-map="up">8</div>
-            <div class="key">9</div>
-            <div class="key active" data-map="left">4</div>
-            <div class="key active" data-map="down">5</div>
-            <div class="key active" data-map="right">6</div>
+            <div class="key">4</div>
+            <div class="key active" data-map="up">5</div>
+            <div class="key">6</div>
+            <div class="key active" data-map="left">1</div>
+            <div class="key active" data-map="down">2</div>
+            <div class="key active" data-map="right">3</div>
           </div>
         </div>
         <div class="demo-arrow">→</div>
@@ -131,7 +131,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
           </div>
           <h3 data-i18n="f3Title">Đổi phím linh hoạt</h3>
-          <p data-i18n-html="f3Body">Chọn nhanh bố cục <code>8-5-4-6</code> hoặc <code>8-2-4-6</code>, hoặc tự gán lại từng phím và phím nóng theo ý muốn.</p>
+          <p data-i18n-html="f3Body">Chọn nhanh bố cục <code>5-2-1-3</code>, <code>8-2-4-6</code> hoặc <code>8-5-4-6</code>, hoặc tự gán lại từng phím và phím nóng theo ý muốn.</p>
         </div>
         <div class="card">
           <div class="card-icon">
@@ -176,7 +176,7 @@
         <div class="card">
           <div class="step-num">03</div>
           <h3 data-i18n="s3Title">Bắt đầu sử dụng</h3>
-          <p data-i18n-html="s3Body">Dùng <code>8 / 5 / 4 / 6</code> thay phím mũi tên. Khi đóng cửa sổ, ứng dụng sẽ thu gọn xuống khay hệ thống.</p>
+          <p data-i18n-html="s3Body">Dùng <code>5 / 2 / 1 / 3</code> thay phím mũi tên. Khi đóng cửa sổ, ứng dụng sẽ thu gọn xuống khay hệ thống.</p>
         </div>
       </div>
     </section>

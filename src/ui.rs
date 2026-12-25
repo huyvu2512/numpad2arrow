@@ -129,14 +129,14 @@ enum HitTarget {
     BindDown,
     BindLeft,
     BindRight,
-    Preset8546,
+    Preset5213,
     Preset8246,
+    Preset8546,
     BindHotkey,
     ToggleLockOthers,
     ToggleAutoNumlock,
     ToggleStartup,
     ToggleShowOnStart,
-    ToggleDriverMode,
     CycleLanguage,
     ToggleAutoUpdate,
     CheckUpdateNow,
@@ -154,9 +154,6 @@ pub struct PanelCallbacks {
     pub on_update_config: fn(AppConfig),
     pub is_startup: fn() -> bool,
     pub on_toggle_startup: fn(),
-    pub is_driver_mode: fn() -> bool,
-    pub is_driver_pending_reboot: fn() -> bool,
-    pub on_toggle_driver_mode: fn(),
     pub on_check_update: fn(),
     pub on_rebind_changed: fn(RebindTarget),
     pub on_open_website: fn(),
@@ -177,8 +174,8 @@ static mut BACK_DC: HDC = null_mut();
 static mut BACK_BMP: windows_sys::Win32::Graphics::Gdi::HBITMAP = null_mut();
 static mut BACK_W: i32 = 0;
 static mut BACK_H: i32 = 0;
-static mut ANIM_POS: [f32; 7] = [0.0; 7];
-static mut ANIM_TARGET: [f32; 7] = [0.0; 7];
+static mut ANIM_POS: [f32; 6] = [0.0; 6];
+static mut ANIM_TARGET: [f32; 6] = [0.0; 6];
 static mut ANIM_INIT: bool = false;
 static mut LANG_BTN_RECT: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
 
@@ -583,8 +580,6 @@ unsafe fn paint_panel(hwnd: HWND) {
     let enabled = (cb.is_enabled)();
     let cfg = (cb.get_config)();
     let startup = (cb.is_startup)();
-    let driver_mode = (cb.is_driver_mode)();
-    let driver_pending = (cb.is_driver_pending_reboot)();
     let lang = resolve_lang(&cfg.language);
     let t = tr(lang);
 
@@ -595,7 +590,6 @@ unsafe fn paint_panel(hwnd: HWND) {
         if startup { 1.0 } else { 0.0 },
         if cfg.show_panel_on_start { 1.0 } else { 0.0 },
         if cfg.auto_check_update { 1.0 } else { 0.0 },
-        if driver_mode { 1.0 } else { 0.0 },
     ];
     let btn_fill = |target: HitTarget| -> COLORREF {
         if HOVER_TARGET == Some(target) {
@@ -746,42 +740,56 @@ unsafe fn paint_panel(hwnd: HWND) {
         );
 
         queue_text(
-            RECT { left: pad + s(16), top: s(404), right: pad + s(190), bottom: s(436) },
+            RECT { left: pad + s(16), top: s(404), right: pad + s(166), bottom: s(436) },
             t.presets,
             f_body,
             text_pri,
             false,
         );
 
-        let is_8546 = cfg.scan_up == 0x48
-            && cfg.scan_down == 0x4C
-            && cfg.scan_left == 0x4B
-            && cfg.scan_right == 0x4D;
+        let is_5213 = cfg.scan_up == 0x4C
+            && cfg.scan_down == 0x50
+            && cfg.scan_left == 0x4F
+            && cfg.scan_right == 0x51;
         let is_8246 = cfg.scan_up == 0x48
             && cfg.scan_down == 0x50
             && cfg.scan_left == 0x4B
             && cfg.scan_right == 0x4D;
+        let is_8546 = cfg.scan_up == 0x48
+            && cfg.scan_down == 0x4C
+            && cfg.scan_left == 0x4B
+            && cfg.scan_right == 0x4D;
 
-        let p1 = RECT { left: cw - pad - s(230), top: s(404), right: cw - pad - s(128), bottom: s(436) };
-        let p2 = RECT { left: cw - pad - s(118), top: s(404), right: cw - pad - s(16), bottom: s(436) };
+        let p1 = RECT { left: cw - pad - s(314), top: s(404), right: cw - pad - s(220), bottom: s(436) };
+        let p2 = RECT { left: cw - pad - s(212), top: s(404), right: cw - pad - s(118), bottom: s(436) };
+        let p3 = RECT { left: cw - pad - s(110), top: s(404), right: cw - pad - s(16), bottom: s(436) };
         fill_round_rect(
             hdc,
             p1,
             s(8),
-            if is_8546 { rgb(228, 228, 231) } else { btn_bg },
-            Some(if is_8546 { rgb(228, 228, 231) } else { border_card }),
+            if is_5213 { rgb(228, 228, 231) } else { btn_fill(HitTarget::Preset5213) },
+            Some(if is_5213 { rgb(228, 228, 231) } else { border_card }),
         );
         fill_round_rect(
             hdc,
             p2,
             s(8),
-            if is_8246 { rgb(228, 228, 231) } else { btn_bg },
+            if is_8246 { rgb(228, 228, 231) } else { btn_fill(HitTarget::Preset8246) },
             Some(if is_8246 { rgb(228, 228, 231) } else { border_card }),
         );
-        queue_text(p1, "8 - 5 - 4 - 6", f_sec, if is_8546 { bg_main } else { text_pri }, true);
+        fill_round_rect(
+            hdc,
+            p3,
+            s(8),
+            if is_8546 { rgb(228, 228, 231) } else { btn_fill(HitTarget::Preset8546) },
+            Some(if is_8546 { rgb(228, 228, 231) } else { border_card }),
+        );
+        queue_text(p1, "5 - 2 - 1 - 3", f_sec, if is_5213 { bg_main } else { text_pri }, true);
         queue_text(p2, "8 - 2 - 4 - 6", f_sec, if is_8246 { bg_main } else { text_pri }, true);
-        hits_mut().push((p1, HitTarget::Preset8546));
+        queue_text(p3, "8 - 5 - 4 - 6", f_sec, if is_8546 { bg_main } else { text_pri }, true);
+        hits_mut().push((p1, HitTarget::Preset5213));
         hits_mut().push((p2, HitTarget::Preset8246));
+        hits_mut().push((p3, HitTarget::Preset8546));
 
         queue_text(
             RECT { left: pad + s(16), top: s(452), right: cw - pad - s(160), bottom: s(484) },
@@ -829,8 +837,8 @@ unsafe fn paint_panel(hwnd: HWND) {
             hits_mut().push((rst_btn, HitTarget::ResetDefaults));
         }
     } else if ACTIVE_TAB == Tab::Settings {
-        // Tab Settings (General card with Driver Mode toggle)
-        let c1 = RECT { left: pad, top: s(122), right: cw - pad, bottom: s(418) };
+        // Tab Settings (General card)
+        let c1 = RECT { left: pad, top: s(122), right: cw - pad, bottom: s(378) };
         fill_round_rect(hdc, c1, s(12), bg_card, Some(border_card));
         queue_text(
             RECT { left: pad + s(16), top: s(134), right: cw - pad - s(16), bottom: s(158) },
@@ -840,31 +848,20 @@ unsafe fn paint_panel(hwnd: HWND) {
             false,
         );
 
-        let driver_lbl = if driver_pending {
-            t.driver_mode_pending
-        } else {
-            t.driver_mode
-        };
         let toggles = [
-            (t.lock_others, 1usize, HitTarget::ToggleLockOthers, text_pri),
-            (t.auto_numlock, 2usize, HitTarget::ToggleAutoNumlock, text_pri),
-            (t.run_startup, 3usize, HitTarget::ToggleStartup, text_pri),
-            (t.show_on_start, 4usize, HitTarget::ToggleShowOnStart, text_pri),
-            (
-                driver_lbl,
-                6usize,
-                HitTarget::ToggleDriverMode,
-                if driver_pending { rgb(251, 191, 36) } else { text_pri },
-            ),
+            (t.lock_others, 1usize, HitTarget::ToggleLockOthers),
+            (t.auto_numlock, 2usize, HitTarget::ToggleAutoNumlock),
+            (t.run_startup, 3usize, HitTarget::ToggleStartup),
+            (t.show_on_start, 4usize, HitTarget::ToggleShowOnStart),
         ];
 
-        for (idx, (label, anim_idx, htarget, col)) in toggles.iter().enumerate() {
+        for (idx, (label, anim_idx, htarget)) in toggles.iter().enumerate() {
             let ry = s(168) + (idx as i32) * s(40);
             queue_text(
                 RECT { left: pad + s(16), top: ry, right: cw - pad - s(76), bottom: ry + s(28) },
                 label,
                 f_body,
-                *col,
+                text_pri,
                 false,
             );
             let s_rc = draw_switch(hdc, cw - pad - s(56), ry + s(3), sc, ANIM_POS[*anim_idx]);
@@ -872,7 +869,7 @@ unsafe fn paint_panel(hwnd: HWND) {
         }
 
         // Language dropdown row
-        let lang_y = s(372);
+        let lang_y = s(332);
         queue_text(
             RECT { left: pad + s(16), top: lang_y, right: cw - pad - s(200), bottom: lang_y + s(32) },
             t.language_lbl,
@@ -1051,7 +1048,7 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_TIMER => {
             if wparam == 1 {
                 let mut moving = false;
-                for i in 0..7 {
+                for i in 0..6 {
                     let diff = ANIM_TARGET[i] - ANIM_POS[i];
                     if diff.abs() > 0.02 {
                         ANIM_POS[i] += diff * 0.24;
@@ -1170,18 +1167,26 @@ unsafe extern "system" fn panel_wnd_proc(
                         REBIND_TARGET = RebindTarget::Hotkey;
                         (cb.on_rebind_changed)(RebindTarget::Hotkey);
                     }
-                    HitTarget::Preset8546 => {
+                    HitTarget::Preset5213 => {
                         let mut cfg = (cb.get_config)();
-                        cfg.scan_up = 0x48;
-                        cfg.scan_down = 0x4C;
-                        cfg.scan_left = 0x4B;
-                        cfg.scan_right = 0x4D;
+                        cfg.scan_up = 0x4C;
+                        cfg.scan_down = 0x50;
+                        cfg.scan_left = 0x4F;
+                        cfg.scan_right = 0x51;
                         (cb.on_update_config)(cfg);
                     }
                     HitTarget::Preset8246 => {
                         let mut cfg = (cb.get_config)();
                         cfg.scan_up = 0x48;
                         cfg.scan_down = 0x50;
+                        cfg.scan_left = 0x4B;
+                        cfg.scan_right = 0x4D;
+                        (cb.on_update_config)(cfg);
+                    }
+                    HitTarget::Preset8546 => {
+                        let mut cfg = (cb.get_config)();
+                        cfg.scan_up = 0x48;
+                        cfg.scan_down = 0x4C;
                         cfg.scan_left = 0x4B;
                         cfg.scan_right = 0x4D;
                         (cb.on_update_config)(cfg);
@@ -1206,10 +1211,6 @@ unsafe extern "system" fn panel_wnd_proc(
                         let mut cfg = (cb.get_config)();
                         cfg.show_panel_on_start = !cfg.show_panel_on_start;
                         (cb.on_update_config)(cfg);
-                        SetTimer(hwnd, 1, 16, None);
-                    }
-                    HitTarget::ToggleDriverMode => {
-                        (cb.on_toggle_driver_mode)();
                         SetTimer(hwnd, 1, 16, None);
                     }
                     HitTarget::CycleLanguage => {

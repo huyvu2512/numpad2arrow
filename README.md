@@ -10,7 +10,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-Win32%20API-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
-[![Version](https://img.shields.io/badge/Version-1.0.5-2ea44f)](https://github.com/huyvu2512/numpad2arrow/releases/tag/v1.0.5)
+[![Version](https://img.shields.io/badge/Version-1.0.6-2ea44f)](https://github.com/huyvu2512/numpad2arrow/releases/tag/v1.0.6)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
 [![Stars](https://img.shields.io/github/stars/huyvu2512/numpad2arrow?style=flat-square&label=Stars&color=FFCC00)](https://github.com/huyvu2512/numpad2arrow/stargazers)
@@ -49,12 +49,11 @@
 - **Quick System Tray Toggle** - Left-click the tray icon (or press `F9`) to switch between **Active ↔ Paused** with two distinct tray icons.
 - **Clean 3-Tab Dark Control Panel** - Organized into `Arrow Keys`, `Settings`, and `About`, with crisp `PerMonitorV2` DPI scaling.
 - **Click-to-Rebind** - Click any direction (`Up`, `Down`, `Left`, `Right`) or the toggle hotkey and press the key you want to assign; cancel with `Esc` or by clicking outside.
-- **Quick Presets & Reset** - Switch between `8 - 5 - 4 - 6` (inverted-T) and `8 - 2 - 4 - 6` (traditional), with a one-click reset to defaults.
+- **Quick Presets & Reset** - Switch between `5 - 2 - 1 - 3` (default), `8 - 2 - 4 - 6`, and `8 - 5 - 4 - 6`, with a one-click reset to defaults.
 - **Lock Extra Numpad Keys & Auto NumLock Off** - Prevents accidental presses on unused Numpad keys and automatically turns off `NumLock` when active so `Shift + Numpad` combinations work reliably.
 - **Auto-Detected 5 Languages** - Follows your Windows display language (`Tiếng Việt`, `English`, `日本語`, `한국어`, `中文`) with manual switching in Settings.
-- **Elevated Autostart & Update Checker** - Supports running at Windows startup via Task Scheduler (no UAC prompt on boot) and checks GitHub Releases for updates.
+- **Elevated Autostart & In-App Auto-Updater** - Supports running at Windows startup via Task Scheduler (no UAC prompt on boot) and automatically downloads, SHA-256 verifies, and installs updates from GitHub Releases.
 - **In-App Bug Report & Feedback** - Submit reports or suggestions directly from the Control Panel without needing a GitHub account (creates a GitHub Issue via `api/report`).
-- **Optional Registry `Scancode Map`** - Includes `enable_numpad_arrows.reg` and `restore_default.reg` for driver-level key remapping when apps block synthetic input.
 
 ---
 
@@ -62,10 +61,10 @@
 
 | Numpad Key | Action | Notes |
 | :--- | :--- | :--- |
-| **Numpad 8** | Up (`Up Arrow`) | Customizable in Control Panel |
-| **Numpad 5** | Down (`Down Arrow`) | Or switch preset to `Numpad 2` |
-| **Numpad 4** | Left (`Left Arrow`) | Customizable in Control Panel |
-| **Numpad 6** | Right (`Right Arrow`) | Customizable in Control Panel |
+| **Numpad 5** | Up (`Up Arrow`) | Customizable in Control Panel |
+| **Numpad 2** | Down (`Down Arrow`) | Or switch preset to `8-2-4-6` / `8-5-4-6` |
+| **Numpad 1** | Left (`Left Arrow`) | Customizable in Control Panel |
+| **Numpad 3** | Right (`Right Arrow`) | Customizable in Control Panel |
 | **F9** | Quick Toggle | Global hotkey (customizable) |
 
 ---
@@ -80,9 +79,6 @@
 2. Run the installer (supports 5 languages; click the wrench icon at the bottom-left to change the install folder) and click **Install**.
 3. **Numpad Arrow** opens its Control Panel automatically; click **`X`** to minimize it to the System Tray.
 4. **Left-click** the tray icon (or press `F9`) to toggle on/off; **right-click** to open the menu or **Control Panel**.
-
-> [!NOTE]
-> If an application blocks `SendInput` synthetic keys, run `enable_numpad_arrows.reg` inside the install directory and **Restart** your PC (use `restore_default.reg` to revert).
 
 ### Option 2: Build from Source (Rust)
 

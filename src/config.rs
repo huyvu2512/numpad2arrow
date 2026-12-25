@@ -20,10 +20,10 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            scan_up: 0x48,    // Numpad 8
-            scan_down: 0x4C,  // Numpad 5
-            scan_left: 0x4B,  // Numpad 4
-            scan_right: 0x4D, // Numpad 6
+            scan_up: 0x4C,    // Numpad 5
+            scan_down: 0x50,  // Numpad 2
+            scan_left: 0x4F,  // Numpad 1
+            scan_right: 0x51, // Numpad 3
             hotkey_vk: 0x78,  // F9
             lock_other_numpad: true,
             auto_numlock_off: true,
