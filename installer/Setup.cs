@@ -13,7 +13,7 @@ namespace Numpad2ArrowSetup
     {
         private const string AppName = "Numpad Arrow";
         private const string FolderName = "numpad2arrow";
-        private const string AppVersion = "1.0.3";
+        private const string AppVersion = "1.0.4";
         private const string UninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\numpad2arrow";
         private static readonly string DefaultInstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), FolderName);
@@ -176,6 +176,20 @@ namespace Numpad2ArrowSetup
 
             try { Registry.LocalMachine.DeleteSubKeyTree(UninstallRegPath, false); } catch { }
 
+            bool removedDriverMap = false;
+            try
+            {
+                using (var kbKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Keyboard Layout", true))
+                {
+                    if (kbKey != null && kbKey.GetValue("Scancode Map") != null)
+                    {
+                        kbKey.DeleteValue("Scancode Map", false);
+                        removedDriverMap = true;
+                    }
+                }
+            }
+            catch { }
+
             string installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             try
             {
@@ -187,6 +201,20 @@ namespace Numpad2ArrowSetup
                 });
             }
             catch { }
+
+            if (removedDriverMap)
+            {
+                var r = MessageBox.Show(
+                    t.UninstallRestartAsk,
+                    t.UninstallTitle,
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (r == DialogResult.Yes)
+                {
+                    RunHidden("shutdown.exe", "/r /t 0");
+                    return;
+                }
+            }
 
             try
             {
@@ -275,7 +303,7 @@ namespace Numpad2ArrowSetup
         {
             public string FormTitle, Sub, InstallTo, BrowseTip, BrowseDesc;
             public string StartMenu, Desktop, Startup, Launch, Install, Installing, Fail;
-            public string UninstallTitle, UninstallAsk;
+            public string UninstallTitle, UninstallAsk, UninstallRestartAsk;
         }
 
         internal static string DetectLang()
@@ -305,7 +333,8 @@ namespace Numpad2ArrowSetup
                         Installing = "Đang cài...",
                         Fail = "Cài đặt thất bại: ",
                         UninstallTitle = "Gỡ cài đặt Numpad Arrow",
-                        UninstallAsk = "Bạn có muốn gỡ cài đặt Numpad Arrow không?"
+                        UninstallAsk = "Bạn có muốn gỡ cài đặt Numpad Arrow không?",
+                        UninstallRestartAsk = "Đã gỡ cài đặt và khôi phục bàn phím gốc (Scancode Map).\nBạn có muốn khởi động lại máy ngay để hoàn tất không?"
                     };
                 case "ja":
                     return new Texts
@@ -323,7 +352,8 @@ namespace Numpad2ArrowSetup
                         Installing = "インストール中...",
                         Fail = "インストールに失敗しました: ",
                         UninstallTitle = "Numpad Arrow アンインストール",
-                        UninstallAsk = "Numpad Arrow をアンインストールしますか？"
+                        UninstallAsk = "Numpad Arrow をアンインストールしますか？",
+                        UninstallRestartAsk = "アンインストールし、キーボード設定を元に戻しました。\n今すぐ再起動して完了しますか？"
                     };
                 case "ko":
                     return new Texts
@@ -341,7 +371,8 @@ namespace Numpad2ArrowSetup
                         Installing = "설치 중...",
                         Fail = "설치 실패: ",
                         UninstallTitle = "Numpad Arrow 제거",
-                        UninstallAsk = "Numpad Arrow를 제거하시겠습니까?"
+                        UninstallAsk = "Numpad Arrow를 제거하시겠습니까?",
+                        UninstallRestartAsk = "제거가 완료되었고 기본 키보드 설정이 복원되었습니다.\n지금 재시작하여 완료할까요?"
                     };
                 case "zh":
                     return new Texts
@@ -359,7 +390,8 @@ namespace Numpad2ArrowSetup
                         Installing = "正在安装...",
                         Fail = "安装失败：",
                         UninstallTitle = "卸载 Numpad Arrow",
-                        UninstallAsk = "确定要卸载 Numpad Arrow 吗？"
+                        UninstallAsk = "确定要卸载 Numpad Arrow 吗？",
+                        UninstallRestartAsk = "已卸载并恢复默认键盘映射 (Scancode Map)。\n是否立即重启电脑以生效？"
                     };
                 default:
                     return new Texts
@@ -377,7 +409,8 @@ namespace Numpad2ArrowSetup
                         Installing = "Installing...",
                         Fail = "Installation failed: ",
                         UninstallTitle = "Numpad Arrow Uninstall",
-                        UninstallAsk = "Do you want to uninstall Numpad Arrow?"
+                        UninstallAsk = "Do you want to uninstall Numpad Arrow?",
+                        UninstallRestartAsk = "Uninstalled and restored default keyboard layout (Scancode Map).\nRestart Windows now to complete?"
                     };
             }
         }

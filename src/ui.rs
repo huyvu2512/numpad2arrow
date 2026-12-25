@@ -155,6 +155,7 @@ pub struct PanelCallbacks {
     pub is_startup: fn() -> bool,
     pub on_toggle_startup: fn(),
     pub is_driver_mode: fn() -> bool,
+    pub is_driver_pending_reboot: fn() -> bool,
     pub on_toggle_driver_mode: fn(),
     pub on_check_update: fn(),
     pub on_rebind_changed: fn(RebindTarget),
@@ -583,6 +584,7 @@ unsafe fn paint_panel(hwnd: HWND) {
     let cfg = (cb.get_config)();
     let startup = (cb.is_startup)();
     let driver_mode = (cb.is_driver_mode)();
+    let driver_pending = (cb.is_driver_pending_reboot)();
     let lang = resolve_lang(&cfg.language);
     let t = tr(lang);
 
@@ -838,21 +840,31 @@ unsafe fn paint_panel(hwnd: HWND) {
             false,
         );
 
+        let driver_lbl = if driver_pending {
+            t.driver_mode_pending
+        } else {
+            t.driver_mode
+        };
         let toggles = [
-            (t.lock_others, 1usize, HitTarget::ToggleLockOthers),
-            (t.auto_numlock, 2usize, HitTarget::ToggleAutoNumlock),
-            (t.run_startup, 3usize, HitTarget::ToggleStartup),
-            (t.show_on_start, 4usize, HitTarget::ToggleShowOnStart),
-            (t.driver_mode, 6usize, HitTarget::ToggleDriverMode),
+            (t.lock_others, 1usize, HitTarget::ToggleLockOthers, text_pri),
+            (t.auto_numlock, 2usize, HitTarget::ToggleAutoNumlock, text_pri),
+            (t.run_startup, 3usize, HitTarget::ToggleStartup, text_pri),
+            (t.show_on_start, 4usize, HitTarget::ToggleShowOnStart, text_pri),
+            (
+                driver_lbl,
+                6usize,
+                HitTarget::ToggleDriverMode,
+                if driver_pending { rgb(251, 191, 36) } else { text_pri },
+            ),
         ];
 
-        for (idx, (label, anim_idx, htarget)) in toggles.iter().enumerate() {
+        for (idx, (label, anim_idx, htarget, col)) in toggles.iter().enumerate() {
             let ry = s(168) + (idx as i32) * s(40);
             queue_text(
                 RECT { left: pad + s(16), top: ry, right: cw - pad - s(76), bottom: ry + s(28) },
                 label,
                 f_body,
-                text_pri,
+                *col,
                 false,
             );
             let s_rc = draw_switch(hdc, cw - pad - s(56), ry + s(3), sc, ANIM_POS[*anim_idx]);

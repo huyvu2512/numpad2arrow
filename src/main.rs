@@ -39,10 +39,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetMenuItemBitmaps, SetTimer, SetWindowsHookExW, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, HICON, HMENU, IDYES, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_NOREMOVE, SM_CXSMICON, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_NOREMOVE, SM_CXSMICON,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW,
 };
 
 use config::{is_valid_numpad_non_extended, AppConfig};
@@ -61,6 +62,11 @@ const WM_SHOW_PANEL: u32 = WM_APP + 5;
 const WM_SEND_KEY: u32 = WM_APP + 6;
 const WM_UPDATE_PROGRESS: u32 = WM_APP + 7;
 const WM_UPDATE_DOWNLOAD_DONE: u32 = WM_APP + 8;
+const WM_REINSTALL_HOOK: u32 = WM_APP + 9;
+
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const IDM_PANEL: usize = 1001;
 const IDM_TOGGLE: usize = 1002;
@@ -80,8 +86,10 @@ static ICON_OFF_BYTES: &[u8] = include_bytes!("../assets/logo_off.ico");
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static STARTUP_CACHED: AtomicBool = AtomicBool::new(false);
 static DRIVER_CACHED: AtomicBool = AtomicBool::new(false);
+static DRIVER_PENDING_REBOOT: AtomicBool = AtomicBool::new(false);
 static REBINDING: AtomicBool = AtomicBool::new(false);
 static UPDATING: AtomicBool = AtomicBool::new(false);
+static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
 static SCAN_UP: AtomicU32 = AtomicU32::new(0x48);
 static SCAN_DOWN: AtomicU32 = AtomicU32::new(0x4C);
 static SCAN_LEFT: AtomicU32 = AtomicU32::new(0x4B);
@@ -152,7 +160,7 @@ fn save_config(cfg: AppConfig) {
     };
     if had_prev && keys_changed && is_driver_mode_enabled() {
         let hex = build_scancode_map_hex(cfg.scan_up, cfg.scan_down, cfg.scan_left, cfg.scan_right);
-        let _ = Command::new("reg.exe")
+        let ok = Command::new("reg.exe")
             .args([
                 "add",
                 r"HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layout",
@@ -165,7 +173,12 @@ fn save_config(cfg: AppConfig) {
                 "/f",
             ])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            DRIVER_PENDING_REBOOT.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -352,6 +365,15 @@ fn spawn_sender_thread() {
     let _ = rx.recv();
 }
 
+fn request_reinstall_hook() {
+    let tid = HOOK_TID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_REINSTALL_HOOK, 0, 0);
+        }
+    }
+}
+
 fn spawn_hook_thread(hinstance: windows_sys::Win32::Foundation::HMODULE) -> bool {
     let hinst_raw = hinstance as usize;
     let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
@@ -359,7 +381,7 @@ fn spawn_hook_thread(hinstance: windows_sys::Win32::Foundation::HMODULE) -> bool
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let mut msg: MSG = std::mem::zeroed();
         PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-        let h = SetWindowsHookExW(
+        let mut h = SetWindowsHookExW(
             WH_KEYBOARD_LL,
             Some(hook_proc),
             hinst_raw as windows_sys::Win32::Foundation::HMODULE,
@@ -372,7 +394,25 @@ fn spawn_hook_thread(hinstance: windows_sys::Win32::Foundation::HMODULE) -> bool
         HOOK_HANDLE = h;
         HOOK_TID.store(GetCurrentThreadId(), Ordering::Release);
         let _ = tx.send(true);
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_REINSTALL_HOOK
+                && HELD_ARROWS.load(Ordering::Relaxed) == 0
+                && !REBINDING.load(Ordering::Relaxed)
+            {
+                let new_h = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(hook_proc),
+                    hinst_raw as windows_sys::Win32::Foundation::HMODULE,
+                    0,
+                );
+                if !new_h.is_null() {
+                    let old_h = h;
+                    h = new_h;
+                    HOOK_HANDLE = new_h;
+                    UnhookWindowsHookEx(old_h);
+                }
+            }
+        }
         UnhookWindowsHookEx(h);
         HOOK_HANDLE = null_mut();
         HOOK_TID.store(0, Ordering::Release);
@@ -461,6 +501,17 @@ fn is_driver_mode_enabled() -> bool {
     DRIVER_CACHED.load(Ordering::Relaxed)
 }
 
+fn is_driver_pending_reboot() -> bool {
+    DRIVER_PENDING_REBOOT.load(Ordering::Relaxed)
+}
+
+fn restart_windows_now() {
+    let _ = Command::new("shutdown.exe")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
 fn build_scancode_map_hex(up: u32, down: u32, left: u32, right: u32) -> String {
     // Scancode Map format:
     // 8 bytes zero header | 4 bytes entry count (5 = 4 mappings + null terminator) |
@@ -500,8 +551,12 @@ fn toggle_driver_mode() {
     unsafe {
         let cap = wide("Numpad Arrow");
         if ok {
+            DRIVER_PENDING_REBOOT.store(true, Ordering::Relaxed);
+            refresh_panel();
             let msg = wide(if currently_on { t.driver_off_msg } else { t.driver_on_msg });
-            MessageBoxW(MAIN_HWND, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            if MessageBoxW(MAIN_HWND, msg.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES {
+                restart_windows_now();
+            }
         } else {
             let msg = wide(t.driver_err_msg);
             MessageBoxW(MAIN_HWND, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
@@ -588,8 +643,11 @@ fn toggle_enabled_fn() {
         ENABLED.store(next, Ordering::Relaxed);
         if !next {
             release_held_arrows();
-        } else if get_config_copy().auto_numlock_off {
-            ensure_numlock_off();
+        } else {
+            request_reinstall_hook();
+            if get_config_copy().auto_numlock_off {
+                ensure_numlock_off();
+            }
         }
         update_tray(NIM_MODIFY);
         refresh_panel();
@@ -772,6 +830,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
         if is_down || is_up {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            LAST_HOOK_TICK.store(kb.time, Ordering::Relaxed);
 
             if (kb.flags & LLKHF_INJECTED) == 0 {
                 // Click-to-Rebind capture mode
@@ -890,8 +949,25 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam == 1 && update_tray(NIM_ADD) {
                 KillTimer(hwnd, 1);
+            } else if wparam == 2
+                && ENABLED.load(Ordering::Relaxed)
+                && HELD_ARROWS.load(Ordering::Relaxed) == 0
+                && !REBINDING.load(Ordering::Relaxed)
+            {
+                let now = GetTickCount();
+                let last = LAST_HOOK_TICK.load(Ordering::Relaxed);
+                if now.wrapping_sub(last) > 12_000 {
+                    request_reinstall_hook();
+                    LAST_HOOK_TICK.store(now, Ordering::Relaxed);
+                }
             }
             0
+        }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                request_reinstall_hook();
+            }
+            1
         }
         WM_UPDATE_RESULT => {
             if let Ok(mut g) = PENDING_UPDATE.lock() {
@@ -1029,6 +1105,11 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount() -> u32;
+}
+
 fn main() {
     unsafe {
         // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -1116,6 +1197,7 @@ fn main() {
                 is_startup: is_startup_enabled,
                 on_toggle_startup: toggle_startup,
                 is_driver_mode: is_driver_mode_enabled,
+                is_driver_pending_reboot,
                 on_toggle_driver_mode: toggle_driver_mode,
                 on_check_update: || trigger_update_check(false),
                 on_rebind_changed: |target| {
@@ -1164,6 +1246,8 @@ fn main() {
             MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
             return;
         }
+        LAST_HOOK_TICK.store(GetTickCount(), Ordering::Relaxed);
+        SetTimer(MAIN_HWND, 2, 15_000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
